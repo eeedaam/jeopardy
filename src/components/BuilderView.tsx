@@ -123,7 +123,7 @@ export function BuilderView({
           onClick={onGoHome}
           className="font-display-board text-3xl font-black tracking-wide text-gold-500 hover:text-gold-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer leading-none"
         >
-          JeopardyHost
+          Jeopardy
         </button>
 
         <div className="flex flex-wrap items-center gap-2">
