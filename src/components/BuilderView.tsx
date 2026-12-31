@@ -417,8 +417,8 @@ export function BuilderView({
               <h2 className="text-base font-bold text-white">Your Saved Games</h2>
               <p className="text-xs text-slate-400 mt-0.5">
                 {user
-                  ? `Signed in as ${user.email ?? 'Google account'}`
-                  : 'Sign in with Google for short cloud URLs, or use instant browser links.'}
+                  ? `Signed in as ${user.email ?? 'your account'}`
+                  : 'Sign in for short cloud URLs, or use instant browser links.'}
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -452,7 +452,7 @@ export function BuilderView({
                     onClick={onSignIn}
                     className="px-4 py-2 rounded-lg bg-stage-800 border border-stage-600 text-xs font-semibold text-white hover:bg-stage-700 transition-colors cursor-pointer"
                   >
-                    Sign in with Google
+                    Sign in
                   </button>
                 )}
               </div>
@@ -499,15 +499,6 @@ export function BuilderView({
             >
               Manage all saved games
             </button>
-            {!user && (
-              <button
-                type="button"
-                onClick={onSignIn}
-                className="text-xs font-medium text-slate-300 hover:text-white transition-colors cursor-pointer"
-              >
-                Sign in with Google
-              </button>
-            )}
           </div>
         </div>
       </section>

@@ -50,7 +50,7 @@ export function ConfirmNewBlankModal({
         </p>
         {!isSignedIn && (
           <p className="mt-2 text-xs text-slate-400 leading-relaxed">
-            You&apos;re not signed in — clicking Save will prompt you to sign in with Google before saving to the cloud and loading the blank board.
+            You&apos;re not signed in — clicking Save will let you sign in with Google or email before saving to the cloud and loading the blank board.
           </p>
         )}
 

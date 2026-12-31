@@ -109,14 +109,14 @@ export function SavedGamesModal({
                   onClick={onSignIn}
                   className="px-3 py-1.5 rounded-lg bg-gold-500 text-stage-950 text-xs font-bold hover:bg-gold-400 transition-colors cursor-pointer"
                 >
-                  Sign in with Google
+                  Sign in
                 </button>
               )}
             </div>
 
             {!user ? (
               <p className="text-xs text-slate-400 bg-stage-900 border border-stage-700/70 rounded-lg p-4 leading-relaxed">
-                Sign in with Google to save games to permanent short links like <span className="font-mono text-slate-200">/play/abc123</span> that you can access from any laptop or projector.
+                Sign in with Google or email to save games to permanent short links like <span className="font-mono text-slate-200">/play/abc123</span> that you can access from any laptop or projector.
               </p>
             ) : loadingCloud ? (
               <p className="text-xs text-slate-400 py-4">Loading your cloud games...</p>

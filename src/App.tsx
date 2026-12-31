@@ -14,7 +14,6 @@ import {
 } from './types/game';
 import {
   auth,
-  signInWithGoogle,
   signOutUser,
   testConnection,
 } from './lib/firebase';
@@ -45,6 +44,7 @@ import { HostMenuModal } from './components/HostMenuModal';
 import { TeamManagerModal } from './components/TeamManagerModal';
 import { GameResultsModal } from './components/GameResultsModal';
 import { ConfirmNewBlankModal } from './components/ConfirmNewBlankModal';
+import { AuthModal } from './components/AuthModal';
 import { PrintAnswerKey } from './components/PrintAnswerKey';
 
 let teamIdCounter = 1;
@@ -95,6 +95,8 @@ export default function App() {
   const [fjOpen, setFjOpen] = useState(false);
   const [resultsOpen, setResultsOpen] = useState(false);
   const [confirmNewBlankOpen, setConfirmNewBlankOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [pendingAfterAuth, setPendingAfterAuth] = useState<'NONE' | 'SAVE_CLOUD' | 'SAVE_AND_RESET'>('NONE');
 
   // Live Play State (strictly in-memory for the active session — NEVER saved to Firestore)
   const [hasLiveSession, setHasLiveSession] = useState(false);
@@ -272,6 +274,7 @@ export default function App() {
         setEditingTile(null);
         setShareOpen(false);
         setSavedModalOpen(false);
+        setAuthModalOpen(false);
         if (!isSaving) setConfirmNewBlankOpen(false);
       }
     };
@@ -435,14 +438,11 @@ export default function App() {
     setConfirmNewBlankOpen(true);
   };
 
-  const handleSaveAndResetBlank = async () => {
-    let activeUser = user;
-    if (!activeUser) {
-      activeUser = await handleSignIn();
-      if (!activeUser) return;
-    }
+  const saveAndResetWithUser = async (activeUser: User) => {
     if (!activeUser.emailVerified) {
-      showToast('Please verify your Google account email to save to the cloud.');
+      showToast('Please verify your email address before saving to the cloud.');
+      setPendingAfterAuth('SAVE_AND_RESET');
+      setAuthModalOpen(true);
       return;
     }
 
@@ -469,6 +469,15 @@ export default function App() {
     } finally {
       setIsSaving(false);
     }
+  };
+
+  const handleSaveAndResetBlank = async () => {
+    if (!user) {
+      setPendingAfterAuth('SAVE_AND_RESET');
+      setAuthModalOpen(true);
+      return;
+    }
+    await saveAndResetWithUser(user);
   };
 
   const handleLoadSample = () => {
@@ -555,33 +564,27 @@ export default function App() {
     saveGameInternal(user);
   };
 
-  const handleSignIn = async (): Promise<User | null> => {
-    try {
-      const signedUser = await signInWithGoogle();
-      if (signedUser) {
-        showToast('Signed in with Google.');
-      } else {
-        showToast('Sign-in cancelled. If the popup closed automatically, allow popups or open the app in a new tab.');
-      }
-      return signedUser;
-    } catch (error) {
-      const code = (error as { code?: string } | null)?.code;
-      if (code === 'auth/popup-blocked') {
-        showToast('Popup blocked by browser. Allow popups for this site and try again.');
-      } else if (code === 'auth/unauthorized-domain') {
-        showToast('This domain is not authorized in Firebase Authentication settings.');
-      } else {
-        showToast('Could not sign in with Google. Please try again.');
-      }
-      return null;
+  const handleOpenSignIn = () => {
+    setPendingAfterAuth('NONE');
+    setAuthModalOpen(true);
+  };
+
+  const handleAuthenticated = async (signedUser: User) => {
+    setAuthModalOpen(false);
+    const nextAction = pendingAfterAuth;
+    setPendingAfterAuth('NONE');
+    showToast(`Signed in as ${signedUser.email ?? 'your account'}.`);
+
+    if (nextAction === 'SAVE_CLOUD') {
+      await saveGameInternal(signedUser);
+    } else if (nextAction === 'SAVE_AND_RESET') {
+      await saveAndResetWithUser(signedUser);
     }
   };
 
-  const handleSignInAndSaveCloud = async () => {
-    const signedUser = await handleSignIn();
-    if (signedUser) {
-      await saveGameInternal(signedUser);
-    }
+  const handleSignInAndSaveCloud = () => {
+    setPendingAfterAuth('SAVE_CLOUD');
+    setAuthModalOpen(true);
   };
 
   const handleSignOut = async () => {
@@ -902,7 +905,7 @@ export default function App() {
             }}
             onImportJsonFile={handleImportJsonFile}
             onOpenSavedModal={() => setSavedModalOpen(true)}
-            onSignIn={handleSignIn}
+            onSignIn={handleOpenSignIn}
             onOpenUrl={handleOpenUrl}
           />
         ) : (
@@ -971,7 +974,7 @@ export default function App() {
           localHistory={localHistory}
           loadingCloud={loadingCloud}
           onClose={() => setSavedModalOpen(false)}
-          onSignIn={handleSignIn}
+          onSignIn={handleOpenSignIn}
           onSignOut={handleSignOut}
           onOpenUrl={handleOpenUrl}
           onCopyUrl={handleCopyUrl}
@@ -1044,6 +1047,15 @@ export default function App() {
           onCancel={() => setConfirmNewBlankOpen(false)}
           onResetWithoutSaving={() => performResetBlank()}
           onSaveAndReset={handleSaveAndResetBlank}
+        />
+
+        <AuthModal
+          open={authModalOpen}
+          onClose={() => {
+            setAuthModalOpen(false);
+            setPendingAfterAuth('NONE');
+          }}
+          onAuthenticated={handleAuthenticated}
         />
 
         <FinalJeopardyModal
