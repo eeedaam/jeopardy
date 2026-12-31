@@ -1,0 +1,1091 @@
+import { useCallback, useEffect, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import {
+  ANIMAL_EMOJIS,
+  GAME_CONSTRAINTS,
+  type AppViewMode,
+  type CloudGameSummary,
+  type Clue,
+  type FinalJeopardyAwardMap,
+  type JeopardyGame,
+  type LocalHistoryEntry,
+  type Team,
+  type TileAwardMap,
+} from './types/game';
+import {
+  auth,
+  signInWithGoogle,
+  signOutUser,
+  testConnection,
+} from './lib/firebase';
+import {
+  buildCloudUrls,
+  buildHashUrls,
+  createBlankGame,
+  createWeatherSample,
+  decodeGameFromToken,
+  deleteCloudGame,
+  listMyCloudGames,
+  loadGameFromCloud,
+  loadLocalHistory,
+  normalizeGame,
+  removeLocalHistoryEntry,
+  saveGameToCloud,
+  saveLocalHistoryEntry,
+} from './lib/gameStorage';
+import { playSound } from './lib/audio';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { BuilderView } from './components/BuilderView';
+import { ClueEditorModal } from './components/ClueEditorModal';
+import { ShareUrlModal } from './components/ShareUrlModal';
+import { SavedGamesModal } from './components/SavedGamesModal';
+import { PlayView } from './components/PlayView';
+import { FinalJeopardyModal } from './components/FinalJeopardyModal';
+import { HostMenuModal } from './components/HostMenuModal';
+import { TeamManagerModal } from './components/TeamManagerModal';
+import { GameResultsModal } from './components/GameResultsModal';
+import { ConfirmNewBlankModal } from './components/ConfirmNewBlankModal';
+import { PrintAnswerKey } from './components/PrintAnswerKey';
+
+let teamIdCounter = 1;
+function createTeam(index: number, usedEmojis: Set<string> = new Set()): Team {
+  const available = ANIMAL_EMOJIS.find((e) => !usedEmojis.has(e)) ?? ANIMAL_EMOJIS[index % ANIMAL_EMOJIS.length];
+  return {
+    id: `team-${Date.now()}-${teamIdCounter++}`,
+    name: `Team ${index + 1}`,
+    score: 0,
+    emoji: available,
+    players: [],
+  };
+}
+
+function createInitialTeams(): Team[] {
+  const picked = new Set<string>();
+  return [0, 1, 2].map((i) => {
+    const t = createTeam(i, picked);
+    picked.add(t.emoji);
+    return t;
+  });
+}
+
+export default function App() {
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+
+  const [viewMode, setViewMode] = useState<AppViewMode>('BUILDER');
+  const [game, setGame] = useState<JeopardyGame>(() => createBlankGame());
+  const [bootLoading, setBootLoading] = useState(true);
+
+  const [cloudGames, setCloudGames] = useState<CloudGameSummary[]>([]);
+  const [loadingCloud, setLoadingCloud] = useState(false);
+  const [localHistory, setLocalHistory] = useState<LocalHistoryEntry[]>(() => loadLocalHistory());
+
+  // Modals & Editor state
+  const [editingTile, setEditingTile] = useState<{ col: number; row: number } | null>(null);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareUrls, setShareUrls] = useState<{ playUrl: string; editUrl: string; isCloud: boolean }>({
+    playUrl: '',
+    editUrl: '',
+    isCloud: false,
+  });
+  const [isSaving, setIsSaving] = useState(false);
+  const [savedModalOpen, setSavedModalOpen] = useState(false);
+  const [hostMenuOpen, setHostMenuOpen] = useState(false);
+  const [teamManagerOpen, setTeamManagerOpen] = useState(false);
+  const [fjOpen, setFjOpen] = useState(false);
+  const [resultsOpen, setResultsOpen] = useState(false);
+  const [confirmNewBlankOpen, setConfirmNewBlankOpen] = useState(false);
+
+  // Live Play State (strictly in-memory for the active session — NEVER saved to Firestore)
+  const [hasLiveSession, setHasLiveSession] = useState(false);
+  const [usedTiles, setUsedTiles] = useState<Set<string>>(() => new Set());
+  const [tileAwards, setTileAwards] = useState<TileAwardMap>({});
+  const [fjAwards, setFjAwards] = useState<FinalJeopardyAwardMap>({});
+  const [teams, setTeams] = useState<Team[]>(() => createInitialTeams());
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [clueOverlayOpen, setClueOverlayOpen] = useState(false);
+  const [revealSignal, setRevealSignal] = useState(0);
+  const [closeSignal, setCloseSignal] = useState(0);
+
+  // Toast feedback
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  const showToast = useCallback((message: string) => {
+    setToastMsg(message);
+  }, []);
+
+  useEffect(() => {
+    if (!toastMsg) return;
+    const t = window.setTimeout(() => setToastMsg(null), 2600);
+    return () => window.clearTimeout(t);
+  }, [toastMsg]);
+
+  // Helper to reset live progress while preserving team roster (or resetting scores too)
+  const resetLiveBoardProgress = useCallback((resetScores: boolean) => {
+    setUsedTiles(new Set());
+    setTileAwards({});
+    setFjAwards({});
+    if (resetScores) {
+      setTeams((prev) => prev.map((t) => ({ ...t, score: 0 })));
+    }
+  }, []);
+
+  // Startup Firestore connection check + auth subscription
+  useEffect(() => {
+    testConnection();
+    const unsub = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+    });
+    return unsub;
+  }, []);
+
+  // Load user's saved cloud games when signed in
+  const refreshCloudGames = useCallback(async (uid: string) => {
+    setLoadingCloud(true);
+    try {
+      const items = await listMyCloudGames(uid);
+      setCloudGames(items);
+    } catch {
+      showToast('Could not load cloud games.');
+    } finally {
+      setLoadingCloud(false);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    if (!authReady) return;
+    if (user) {
+      refreshCloudGames(user.uid);
+    } else {
+      setCloudGames([]);
+    }
+  }, [authReady, user, refreshCloudGames]);
+
+  // Route loader (/play/:id, /edit/:id, #play=..., #edit=...)
+  const resolveRoute = useCallback(async (currentUser: User | null) => {
+    const pathMatch = window.location.pathname.match(/^\/(play|edit)\/([a-zA-Z0-9_-]+)$/);
+    const search = new URLSearchParams(window.location.search);
+    const queryMode = search.get('mode');
+    const queryId = search.get('id');
+
+    const cloudMode = pathMatch?.[1] ?? (queryMode === 'play' || queryMode === 'edit' ? queryMode : null);
+    const cloudId = pathMatch?.[2] ?? queryId;
+
+    if (cloudMode && cloudId) {
+      try {
+        const loaded = await loadGameFromCloud(cloudId);
+        if (loaded) {
+          setGame(loaded);
+          resetLiveBoardProgress(true);
+          setResultsOpen(false);
+          if (cloudMode === 'play') {
+            setHasLiveSession(true);
+            setViewMode('PLAY');
+          } else if (!loaded.ownerId || (currentUser && currentUser.uid === loaded.ownerId)) {
+            setHasLiveSession(false);
+            setViewMode('BUILDER');
+          } else {
+            setHasLiveSession(true);
+            setViewMode('PLAY');
+            showToast('Opened in Play mode. Use Host Menu to duplicate and edit.');
+          }
+          return;
+        }
+        showToast('Saved game not found. Starting a blank board.');
+      } catch {
+        showToast('Could not load game URL.');
+      }
+      setViewMode('BUILDER');
+      return;
+    }
+
+    const hash = window.location.hash || '';
+    if (hash.startsWith('#play=') || hash.startsWith('#edit=')) {
+      const isPlay = hash.startsWith('#play=');
+      const token = hash.slice(6);
+      try {
+        const decoded = await decodeGameFromToken(token);
+        setGame(decoded);
+        resetLiveBoardProgress(true);
+        setResultsOpen(false);
+        setHasLiveSession(isPlay);
+        setViewMode(isPlay ? 'PLAY' : 'BUILDER');
+        return;
+      } catch {
+        showToast('Could not decode game URL.');
+      }
+    }
+
+    setViewMode('BUILDER');
+  }, [showToast, resetLiveBoardProgress]);
+
+  // Initial route boot once auth settles
+  useEffect(() => {
+    if (!authReady) return;
+    let cancelled = false;
+    (async () => {
+      await resolveRoute(user);
+      if (!cancelled) setBootLoading(false);
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // Only run initial boot once when authReady becomes true
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady]);
+
+  // Listen for browser back/forward or hash changes
+  useEffect(() => {
+    const onNav = () => {
+      resolveRoute(auth.currentUser);
+    };
+    window.addEventListener('popstate', onNav);
+    window.addEventListener('hashchange', onNav);
+    return () => {
+      window.removeEventListener('popstate', onNav);
+      window.removeEventListener('hashchange', onNav);
+    };
+  }, [resolveRoute]);
+
+  // Global keyboard shortcuts for Play & Builder modals
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName ?? '';
+      const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+
+      if (viewMode === 'PLAY') {
+        if (e.code === 'Space' && !isTyping && clueOverlayOpen) {
+          e.preventDefault();
+          setRevealSignal((s) => s + 1);
+        } else if (e.key === 'Escape') {
+          if (clueOverlayOpen) {
+            setCloseSignal((s) => s + 1);
+          } else {
+            setHostMenuOpen(false);
+            setTeamManagerOpen(false);
+            setFjOpen(false);
+            setResultsOpen(false);
+          }
+        }
+      } else if (e.key === 'Escape') {
+        setEditingTile(null);
+        setShareOpen(false);
+        setSavedModalOpen(false);
+        if (!isSaving) setConfirmNewBlankOpen(false);
+      }
+    };
+
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [viewMode, clueOverlayOpen, isSaving]);
+
+  /* ---------------- Builder Mutations ---------------- */
+  const handleTitleChange = (title: string) => {
+    setGame((prev) => ({ ...prev, title }));
+  };
+
+  const handleCategoryTitleChange = (col: number, title: string) => {
+    setGame((prev) => ({
+      ...prev,
+      categories: prev.categories.map((cat, idx) =>
+        idx === col ? { ...cat, title } : cat
+      ),
+    }));
+  };
+
+  const handleSaveClue = (updated: Clue, goNext: boolean) => {
+    if (!editingTile) return;
+    const { col, row } = editingTile;
+    setGame((prev) => ({
+      ...prev,
+      categories: prev.categories.map((cat, cIdx) =>
+        cIdx !== col
+          ? cat
+          : {
+              ...cat,
+              clues: cat.clues.map((cl, rIdx) => (rIdx === row ? updated : cl)),
+            }
+      ),
+    }));
+
+    if (goNext) {
+      const rows = game.categories[0]?.clues.length ?? 5;
+      const cols = game.categories.length;
+      let nextRow = row + 1;
+      let nextCol = col;
+      if (nextRow >= rows) {
+        nextRow = 0;
+        nextCol = (col + 1) % cols;
+      }
+      setEditingTile({ col: nextCol, row: nextRow });
+    } else {
+      setEditingTile(null);
+    }
+  };
+
+  const handleClearClue = () => {
+    if (!editingTile) return;
+    const { col, row } = editingTile;
+    setGame((prev) => ({
+      ...prev,
+      categories: prev.categories.map((cat, cIdx) =>
+        cIdx !== col
+          ? cat
+          : {
+              ...cat,
+              clues: cat.clues.map((cl, rIdx) =>
+                rIdx === row ? { ...cl, q: '', a: '', dd: false } : cl
+              ),
+            }
+      ),
+    }));
+    setEditingTile(null);
+  };
+
+  const handleChangeColumns = (delta: number) => {
+    setGame((prev) => {
+      const cols = prev.categories.length;
+      const rows = prev.categories[0]?.clues.length ?? 5;
+      if (delta > 0 && cols < GAME_CONSTRAINTS.MAX_COLS) {
+        return {
+          ...prev,
+          categories: [
+            ...prev.categories,
+            {
+              title: `Category ${cols + 1}`,
+              clues: Array.from({ length: rows }, (_, r) => ({
+                q: '',
+                a: '',
+                pts: (r + 1) * prev.pointStep,
+                dd: false,
+              })),
+            },
+          ],
+        };
+      }
+      if (delta < 0 && cols > GAME_CONSTRAINTS.MIN_COLS) {
+        return { ...prev, categories: prev.categories.slice(0, -1) };
+      }
+      return prev;
+    });
+  };
+
+  const handleChangeRows = (delta: number) => {
+    setGame((prev) => {
+      const rows = prev.categories[0]?.clues.length ?? 5;
+      if (delta > 0 && rows < GAME_CONSTRAINTS.MAX_ROWS) {
+        return {
+          ...prev,
+          categories: prev.categories.map((cat) => ({
+            ...cat,
+            clues: [
+              ...cat.clues,
+              { q: '', a: '', pts: (rows + 1) * prev.pointStep, dd: false },
+            ],
+          })),
+        };
+      }
+      if (delta < 0 && rows > GAME_CONSTRAINTS.MIN_ROWS) {
+        return {
+          ...prev,
+          categories: prev.categories.map((cat) => ({
+            ...cat,
+            clues: cat.clues.slice(0, -1),
+          })),
+        };
+      }
+      return prev;
+    });
+  };
+
+  const handleTogglePointScale = () => {
+    setGame((prev) => {
+      const nextStep = prev.pointStep === 100 ? 200 : 100;
+      return {
+        ...prev,
+        pointStep: nextStep,
+        categories: prev.categories.map((cat) => ({
+          ...cat,
+          clues: cat.clues.map((cl, r) => ({ ...cl, pts: (r + 1) * nextStep })),
+        })),
+      };
+    });
+  };
+
+  const handleFinalJeopardyChange = (patch: Partial<JeopardyGame['finalJeopardy']>) => {
+    setGame((prev) => ({
+      ...prev,
+      finalJeopardy: { ...prev.finalJeopardy, ...patch },
+    }));
+  };
+
+  const performResetBlank = (toastText = 'Started a fresh blank game.') => {
+    setGame(createBlankGame());
+    resetLiveBoardProgress(true);
+    setHasLiveSession(false);
+    setResultsOpen(false);
+    setConfirmNewBlankOpen(false);
+    setViewMode('BUILDER');
+    window.history.replaceState(null, '', '/');
+    showToast(toastText);
+  };
+
+  const handleRequestNewBlank = () => {
+    setConfirmNewBlankOpen(true);
+  };
+
+  const handleSaveAndResetBlank = async () => {
+    let activeUser = user;
+    if (!activeUser) {
+      activeUser = await handleSignIn();
+      if (!activeUser) return;
+    }
+    if (!activeUser.emailVerified) {
+      showToast('Please verify your Google account email to save to the cloud.');
+      return;
+    }
+
+    setIsSaving(true);
+    try {
+      const rows = game.categories[0]?.clues.length ?? 5;
+      const safeTitle = game.title.trim() || 'Untitled Jeopardy Game';
+      const res = await saveGameToCloud({ ...game, title: safeTitle }, activeUser.uid);
+
+      const updatedHistory = saveLocalHistoryEntry({
+        id: res.id,
+        title: safeTitle,
+        playUrl: res.playUrl,
+        editUrl: res.editUrl,
+        categoriesCount: game.categories.length,
+        rowsCount: rows,
+        isCloud: true,
+      });
+      setLocalHistory(updatedHistory);
+      refreshCloudGames(activeUser.uid);
+      performResetBlank('Saved game! Started a new blank board.');
+    } catch {
+      showToast('Could not save game. Your current board was kept.');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleLoadSample = () => {
+    setGame(createWeatherSample());
+    resetLiveBoardProgress(true);
+    setHasLiveSession(false);
+    setResultsOpen(false);
+    window.history.replaceState(null, '', '/');
+    setViewMode('BUILDER');
+    showToast('Loaded the Weather sample board.');
+  };
+
+  const handleImportJsonFile = (file: File) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result));
+        const normalized = normalizeGame(parsed);
+        setGame({ ...normalized, id: null, ownerId: null });
+        resetLiveBoardProgress(true);
+        setHasLiveSession(false);
+        setSavedModalOpen(false);
+        setViewMode('BUILDER');
+        window.history.replaceState(null, '', '/');
+        showToast('Imported game from JSON.');
+      } catch {
+        showToast('Invalid JSON file.');
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  /* ---------------- Save & Share URLs ---------------- */
+  const saveGameInternal = async (activeUser: User | null) => {
+    setIsSaving(true);
+    try {
+      const rows = game.categories[0]?.clues.length ?? 5;
+      const safeTitle = game.title.trim() || 'Untitled Jeopardy Game';
+
+      if (activeUser && activeUser.emailVerified) {
+        const res = await saveGameToCloud({ ...game, title: safeTitle }, activeUser.uid);
+        setGame((prev) => ({ ...prev, id: res.id, ownerId: activeUser.uid, title: safeTitle }));
+        window.history.replaceState(null, '', `/edit/${res.id}`);
+
+        const updatedHistory = saveLocalHistoryEntry({
+          id: res.id,
+          title: safeTitle,
+          playUrl: res.playUrl,
+          editUrl: res.editUrl,
+          categoriesCount: game.categories.length,
+          rowsCount: rows,
+          isCloud: true,
+        });
+        setLocalHistory(updatedHistory);
+        setShareUrls({ playUrl: res.playUrl, editUrl: res.editUrl, isCloud: true });
+        setShareOpen(true);
+        refreshCloudGames(activeUser.uid);
+        return;
+      }
+
+      // Signed out fallback: instant self-contained compressed URL
+      const hashed = await buildHashUrls({ ...game, title: safeTitle });
+      window.history.replaceState(null, '', `#edit=${hashed.token}`);
+      const updatedHistory = saveLocalHistoryEntry({
+        id: hashed.playUrl,
+        title: safeTitle,
+        playUrl: hashed.playUrl,
+        editUrl: hashed.editUrl,
+        categoriesCount: game.categories.length,
+        rowsCount: rows,
+        isCloud: false,
+      });
+      setLocalHistory(updatedHistory);
+      setShareUrls({ playUrl: hashed.playUrl, editUrl: hashed.editUrl, isCloud: false });
+      setShareOpen(true);
+    } catch {
+      showToast('Could not save game. Please try again.');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleSaveAndShare = () => {
+    saveGameInternal(user);
+  };
+
+  const handleSignIn = async (): Promise<User | null> => {
+    try {
+      const signedUser = await signInWithGoogle();
+      if (signedUser) {
+        showToast('Signed in with Google.');
+      } else {
+        showToast('Sign-in cancelled. If the popup closed automatically, allow popups or open the app in a new tab.');
+      }
+      return signedUser;
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code;
+      if (code === 'auth/popup-blocked') {
+        showToast('Popup blocked by browser. Allow popups for this site and try again.');
+      } else if (code === 'auth/unauthorized-domain') {
+        showToast('This domain is not authorized in Firebase Authentication settings.');
+      } else {
+        showToast('Could not sign in with Google. Please try again.');
+      }
+      return null;
+    }
+  };
+
+  const handleSignInAndSaveCloud = async () => {
+    const signedUser = await handleSignIn();
+    if (signedUser) {
+      await saveGameInternal(signedUser);
+    }
+  };
+
+  const handleSignOut = async () => {
+    await signOutUser();
+    showToast('Signed out.');
+  };
+
+  const handleOpenUrl = async (url: string) => {
+    setSavedModalOpen(false);
+    try {
+      const parsed = new URL(url, window.location.origin);
+      const nextRelative = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+      window.history.pushState(null, '', nextRelative);
+      await resolveRoute(auth.currentUser);
+    } catch {
+      showToast('Could not open that game URL.');
+    }
+  };
+
+  const handleCopyUrl = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast('Copied URL to clipboard.');
+    } catch {
+      showToast('Could not copy URL.');
+    }
+  };
+
+  const handleDeleteCloud = async (id: string) => {
+    try {
+      await deleteCloudGame(id);
+      setCloudGames((prev) => prev.filter((item) => item.id !== id));
+      if (game.id === id) {
+        setGame((prev) => ({ ...prev, id: null, ownerId: null }));
+        window.history.replaceState(null, '', '/');
+      }
+      showToast('Deleted cloud game.');
+    } catch {
+      showToast('Could not delete cloud game.');
+    }
+  };
+
+  const handleRemoveLocal = (playUrl: string) => {
+    setLocalHistory(removeLocalHistoryEntry(playUrl));
+  };
+
+  /* ---------------- Live Host Actions (Preserves Progress Across Edit!) ---------------- */
+  const handleEnterOrResumePlay = () => {
+    // Do NOT wipe progress when returning to an in-progress game!
+    setHasLiveSession(true);
+    setViewMode('PLAY');
+  };
+
+  const handleMarkTileUsed = useCallback((key: string) => {
+    setUsedTiles((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+
+      const totalTiles = game.categories.length * (game.categories[0]?.clues.length ?? 5);
+      if (next.size >= totalTiles && totalTiles > 0) {
+        if (game.finalJeopardy.enabled) {
+          showToast('All tiles cleared! Ready for Final Jeopardy.');
+        } else {
+          // Slight delay so the overlay finishes closing cleanly before celebrating
+          window.setTimeout(() => {
+            playSound('final', soundEnabled);
+            setResultsOpen(true);
+          }, 220);
+        }
+      }
+      return next;
+    });
+  }, [game.categories, game.finalJeopardy.enabled, soundEnabled, showToast]);
+
+  const handleToggleTileRestore = useCallback((key: string) => {
+    setUsedTiles((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+
+  /* ---------------- Teams, Emojis & Players ---------------- */
+  const handleSetTeamCount = (count: number) => {
+    setTeams((prev) => {
+      if (count <= prev.length) return prev.slice(0, count);
+      const next = [...prev];
+      const usedEmojis = new Set(next.map((t) => t.emoji));
+      while (next.length < count) {
+        const added = createTeam(next.length, usedEmojis);
+        usedEmojis.add(added.emoji);
+        next.push(added);
+      }
+      return next;
+    });
+  };
+
+  const handleAddTeam = () => {
+    setTeams((prev) => {
+      if (prev.length >= 10) return prev;
+      const usedEmojis = new Set(prev.map((t) => t.emoji));
+      return [...prev, createTeam(prev.length, usedEmojis)];
+    });
+  };
+
+  const handleRemoveTeam = (teamId: string) => {
+    setTeams((prev) => prev.filter((t) => t.id !== teamId));
+  };
+
+  const handleRenameTeam = (teamId: string, name: string) => {
+    setTeams((prev) =>
+      prev.map((team) => (team.id === teamId ? { ...team, name } : team))
+    );
+  };
+
+  const handleSetTeamEmoji = (teamId: string, emoji: string) => {
+    setTeams((prev) =>
+      prev.map((team) => (team.id === teamId ? { ...team, emoji } : team))
+    );
+  };
+
+  const handleAddPlayer = (teamId: string, playerName: string) => {
+    setTeams((prev) =>
+      prev.map((team) =>
+        team.id === teamId
+          ? { ...team, players: [...team.players, playerName] }
+          : team
+      )
+    );
+  };
+
+  const handleRenamePlayer = (teamId: string, playerIdx: number, name: string) => {
+    setTeams((prev) =>
+      prev.map((team) =>
+        team.id === teamId
+          ? {
+              ...team,
+              players: team.players.map((p, i) => (i === playerIdx ? name : p)),
+            }
+          : team
+      )
+    );
+  };
+
+  const handleRemovePlayer = (teamId: string, playerIdx: number) => {
+    setTeams((prev) =>
+      prev.map((team) =>
+        team.id === teamId
+          ? { ...team, players: team.players.filter((_, i) => i !== playerIdx) }
+          : team
+      )
+    );
+  };
+
+  /* ---------------- Scoring & Duplicate-Award Protection ---------------- */
+  const handleAdjustScore = (teamId: string, delta: number) => {
+    setTeams((prev) =>
+      prev.map((team) =>
+        team.id === teamId ? { ...team, score: team.score + delta } : team
+      )
+    );
+    playSound(delta >= 0 ? 'right' : 'wrong', soundEnabled);
+  };
+
+  const handleSetScore = (teamId: string, score: number) => {
+    setTeams((prev) =>
+      prev.map((team) => (team.id === teamId ? { ...team, score } : team))
+    );
+  };
+
+  const handleAwardTilePoints = (tileKey: string, proposedAwards: Record<string, number>) => {
+    const existingForTile = tileAwards[tileKey] ?? {};
+    const accepted: Record<string, number> = {};
+    let netPositive = false;
+
+    for (const [teamId, delta] of Object.entries(proposedAwards)) {
+      if (delta === 0) continue;
+      const prevDelta = existingForTile[teamId] ?? 0;
+      // Block accidental duplicate positive awards OR duplicate negative deductions on the same tile
+      if (delta > 0 && prevDelta > 0) continue;
+      if (delta < 0 && prevDelta < 0) continue;
+      accepted[teamId] = delta;
+      if (delta > 0) netPositive = true;
+    }
+
+    const acceptedEntries = Object.entries(accepted);
+    if (acceptedEntries.length === 0) {
+      showToast('Already awarded on this tile.');
+      return;
+    }
+
+    setTeams((prev) =>
+      prev.map((team) =>
+        accepted[team.id] !== undefined
+          ? { ...team, score: team.score + accepted[team.id] }
+          : team
+      )
+    );
+
+    setTileAwards((prev) => {
+      const current = { ...(prev[tileKey] ?? {}) };
+      for (const [teamId, delta] of acceptedEntries) {
+        current[teamId] = (current[teamId] ?? 0) + delta;
+      }
+      return { ...prev, [tileKey]: current };
+    });
+
+    playSound(netPositive ? 'right' : 'wrong', soundEnabled);
+  };
+
+  const handleUndoTileTeamAward = (tileKey: string, teamId: string) => {
+    const prevDelta = tileAwards[tileKey]?.[teamId] ?? 0;
+    if (prevDelta === 0) return;
+
+    setTeams((prev) =>
+      prev.map((team) =>
+        team.id === teamId ? { ...team, score: team.score - prevDelta } : team
+      )
+    );
+
+    setTileAwards((prev) => {
+      const current = { ...(prev[tileKey] ?? {}) };
+      delete current[teamId];
+      return { ...prev, [tileKey]: current };
+    });
+  };
+
+  const handleUndoAllTileAwards = (tileKey: string) => {
+    const current = tileAwards[tileKey];
+    if (!current) return;
+
+    setTeams((prev) =>
+      prev.map((team) =>
+        current[team.id] ? { ...team, score: team.score - current[team.id] } : team
+      )
+    );
+
+    setTileAwards((prev) => {
+      const next = { ...prev };
+      delete next[tileKey];
+      return next;
+    });
+  };
+
+  const handleApplyFinalResults = (deltasByTeamId: FinalJeopardyAwardMap) => {
+    // Reverse any previously applied FJ awards so re-running Final Jeopardy never double-counts
+    setTeams((prev) =>
+      prev.map((team) => {
+        const oldDelta = fjAwards[team.id] ?? 0;
+        const newDelta = deltasByTeamId[team.id] ?? 0;
+        return { ...team, score: team.score - oldDelta + newDelta };
+      })
+    );
+    setFjAwards(deltasByTeamId);
+    playSound('final', soundEnabled);
+    setResultsOpen(true);
+  };
+
+  const handleCopyCurrentPlayUrl = async () => {
+    setHostMenuOpen(false);
+    if (game.id) {
+      await handleCopyUrl(buildCloudUrls(game.id).playUrl);
+      return;
+    }
+    const { playUrl } = await buildHashUrls(game);
+    await handleCopyUrl(playUrl);
+  };
+
+  const handleDownloadJson = () => {
+    setHostMenuOpen(false);
+    const blob = new Blob([JSON.stringify(game, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${(game.title || 'jeopardy').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+
+  const canEditDirect = !game.ownerId || (user !== null && user.uid === game.ownerId);
+  const currentEditingCat = editingTile ? game.categories[editingTile.col] : null;
+  const currentEditingClue =
+    editingTile && currentEditingCat ? currentEditingCat.clues[editingTile.row] : null;
+
+  return (
+    <ErrorBoundary>
+      <div className="min-h-screen stage-backdrop text-white">
+        {bootLoading ? (
+          <div className="min-h-screen flex items-center justify-center">
+            <p className="font-display-board text-3xl font-bold text-gold-400 tracking-wide">
+              Loading Board...
+            </p>
+          </div>
+        ) : viewMode === 'BUILDER' ? (
+          <BuilderView
+            game={game}
+            user={user}
+            cloudGames={cloudGames}
+            localHistory={localHistory}
+            hasActiveGame={hasLiveSession}
+            activePlayedCount={usedTiles.size}
+            onTitleChange={handleTitleChange}
+            onCategoryTitleChange={handleCategoryTitleChange}
+            onOpenTileEditor={(col, row) => setEditingTile({ col, row })}
+            onChangeColumns={handleChangeColumns}
+            onChangeRows={handleChangeRows}
+            onTogglePointScale={handleTogglePointScale}
+            onFinalJeopardyChange={handleFinalJeopardyChange}
+            onResetBlank={handleRequestNewBlank}
+            onLoadSample={handleLoadSample}
+            onPreviewPlay={handleEnterOrResumePlay}
+            onSaveAndShare={handleSaveAndShare}
+            isSaving={isSaving}
+            onGoHome={() => {
+              setViewMode('BUILDER');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onImportJsonFile={handleImportJsonFile}
+            onOpenSavedModal={() => setSavedModalOpen(true)}
+            onSignIn={handleSignIn}
+            onOpenUrl={handleOpenUrl}
+          />
+        ) : (
+          <PlayView
+            game={game}
+            teams={teams}
+            usedTiles={usedTiles}
+            tileAwards={tileAwards}
+            soundEnabled={soundEnabled}
+            onToggleSound={() => setSoundEnabled((prev) => !prev)}
+            onOpenHostMenu={() => setHostMenuOpen(true)}
+            onOpenTeamManager={() => setTeamManagerOpen(true)}
+            onOpenFinalJeopardy={() => setFjOpen(true)}
+            onOpenResults={() => {
+              playSound('final', soundEnabled);
+              setResultsOpen(true);
+            }}
+            onMarkTileUsed={handleMarkTileUsed}
+            onToggleTileRestore={handleToggleTileRestore}
+            onSetTeamCount={handleSetTeamCount}
+            onRenameTeam={handleRenameTeam}
+            onSetTeamEmoji={handleSetTeamEmoji}
+            onAdjustScore={handleAdjustScore}
+            onSetScore={handleSetScore}
+            onAwardTilePoints={handleAwardTilePoints}
+            onUndoTileTeamAward={handleUndoTileTeamAward}
+            onUndoAllTileAwards={handleUndoAllTileAwards}
+            onActiveOverlayChange={setClueOverlayOpen}
+            revealSignal={revealSignal}
+            closeSignal={closeSignal}
+          />
+        )}
+
+        {/* Modals */}
+        {currentEditingCat && currentEditingClue && (
+          <ClueEditorModal
+            open={Boolean(editingTile)}
+            categoryTitle={currentEditingCat.title}
+            clue={currentEditingClue}
+            onClose={() => setEditingTile(null)}
+            onSave={handleSaveClue}
+            onClear={handleClearClue}
+          />
+        )}
+
+        <ShareUrlModal
+          open={shareOpen}
+          gameTitle={game.title}
+          playUrl={shareUrls.playUrl}
+          editUrl={shareUrls.editUrl}
+          isCloud={shareUrls.isCloud}
+          isSignedIn={Boolean(user)}
+          isSavingToCloud={isSaving}
+          onClose={() => setShareOpen(false)}
+          onOpenPlayNow={() => {
+            setShareOpen(false);
+            handleOpenUrl(shareUrls.playUrl);
+          }}
+          onSignInAndSaveCloud={handleSignInAndSaveCloud}
+        />
+
+        <SavedGamesModal
+          open={savedModalOpen}
+          user={user}
+          cloudGames={cloudGames}
+          localHistory={localHistory}
+          loadingCloud={loadingCloud}
+          onClose={() => setSavedModalOpen(false)}
+          onSignIn={handleSignIn}
+          onSignOut={handleSignOut}
+          onOpenUrl={handleOpenUrl}
+          onCopyUrl={handleCopyUrl}
+          onDeleteCloudGame={handleDeleteCloud}
+          onRemoveLocalEntry={handleRemoveLocal}
+          onImportJsonFile={handleImportJsonFile}
+        />
+
+        <TeamManagerModal
+          open={teamManagerOpen}
+          teams={teams}
+          onClose={() => setTeamManagerOpen(false)}
+          onAddTeam={handleAddTeam}
+          onRemoveTeam={handleRemoveTeam}
+          onRenameTeam={handleRenameTeam}
+          onSetTeamEmoji={handleSetTeamEmoji}
+          onAddPlayer={handleAddPlayer}
+          onRenamePlayer={handleRenamePlayer}
+          onRemovePlayer={handleRemovePlayer}
+        />
+
+        <HostMenuModal
+          open={hostMenuOpen}
+          canEditDirect={canEditDirect}
+          onClose={() => setHostMenuOpen(false)}
+          onEditGame={() => {
+            setHostMenuOpen(false);
+            setHasLiveSession(true);
+            setViewMode('BUILDER');
+          }}
+          onDuplicateGame={() => {
+            setHostMenuOpen(false);
+            setGame((prev) => ({ ...prev, id: null, ownerId: null }));
+            setHasLiveSession(true);
+            window.history.replaceState(null, '', '/');
+            setViewMode('BUILDER');
+            showToast('Created an editable copy with your live progress kept.');
+          }}
+          onOpenTeamManager={() => {
+            setHostMenuOpen(false);
+            setTeamManagerOpen(true);
+          }}
+          onOpenResults={() => {
+            setHostMenuOpen(false);
+            playSound('final', soundEnabled);
+            setResultsOpen(true);
+          }}
+          onResetProgress={() => {
+            setHostMenuOpen(false);
+            resetLiveBoardProgress(true);
+            setResultsOpen(false);
+            showToast('Board and scores reset.');
+          }}
+          onCopyPlayUrl={handleCopyCurrentPlayUrl}
+          onPrintAnswerKey={() => {
+            setHostMenuOpen(false);
+            window.setTimeout(() => window.print(), 100);
+          }}
+          onDownloadJson={handleDownloadJson}
+          onCreateNew={() => {
+            setHostMenuOpen(false);
+            handleRequestNewBlank();
+          }}
+        />
+
+        <ConfirmNewBlankModal
+          open={confirmNewBlankOpen}
+          isSignedIn={Boolean(user)}
+          isSaving={isSaving}
+          onCancel={() => setConfirmNewBlankOpen(false)}
+          onResetWithoutSaving={() => performResetBlank()}
+          onSaveAndReset={handleSaveAndResetBlank}
+        />
+
+        <FinalJeopardyModal
+          open={fjOpen}
+          finalJeopardy={game.finalJeopardy}
+          teams={teams}
+          onClose={() => setFjOpen(false)}
+          onApplyResults={handleApplyFinalResults}
+        />
+
+        <GameResultsModal
+          open={resultsOpen}
+          game={game}
+          teams={teams}
+          tileAwards={tileAwards}
+          fjAwards={fjAwards}
+          pointStep={game.pointStep}
+          onClose={() => setResultsOpen(false)}
+          onAdjustScore={handleAdjustScore}
+          onSetScore={handleSetScore}
+          onEditGame={() => {
+            setResultsOpen(false);
+            setHasLiveSession(true);
+            setViewMode('BUILDER');
+          }}
+          onPlayAgain={() => {
+            setResultsOpen(false);
+            resetLiveBoardProgress(true);
+            showToast('Ready for a fresh round!');
+          }}
+        />
+
+        {/* Printable Host Answer Key */}
+        <PrintAnswerKey game={game} />
+
+        {/* Transient Toast */}
+        {toastMsg && (
+          <div className="no-print fixed bottom-6 left-1/2 -translate-x-1/2 z-[100] bg-gold-500 text-stage-950 font-bold text-sm px-5 py-2.5 rounded-lg shadow-xl">
+            {toastMsg}
+          </div>
+        )}
+      </div>
+    </ErrorBoundary>
+  );
+}

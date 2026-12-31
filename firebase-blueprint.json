@@ -1,0 +1,63 @@
+{
+  "entities": {
+    "Game": {
+      "title": "Game",
+      "description": "A saved Jeopardy game board owned by a signed-in host and playable via its unique document ID URL.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the host who created the game.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Display title of the Jeopardy game board.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "pointStep": {
+          "type": "number",
+          "description": "Base point step per row (e.g. 100 or 200)."
+        },
+        "categories": {
+          "type": "array",
+          "description": "Ordered list of 3 to 7 categories containing 3 to 6 clue objects each."
+        },
+        "finalJeopardy": {
+          "type": "object",
+          "description": "Optional Final Jeopardy round configuration."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the game was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the game was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "pointStep",
+        "categories",
+        "finalJeopardy",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/games/{gameId}": {
+      "schema": {
+        "$ref": "#/entities/Game"
+      },
+      "description": "Stores custom Jeopardy games. Individual games are readable by unguessable ID so hosts can open /play/{gameId} on any projector screen; listing, creating, updating, and deleting are strictly scoped to the verified ownerId."
+    }
+  }
+}

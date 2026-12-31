@@ -1,0 +1,93 @@
+export const GAME_CONSTRAINTS = {
+  MIN_COLS: 3,
+  MAX_COLS: 7,
+  MIN_ROWS: 3,
+  MAX_ROWS: 6,
+  MIN_STEP: 50,
+  MAX_STEP: 1000,
+  MAX_PTS: 100000,
+  MAX_TITLE_LEN: 120,
+  MAX_CAT_LEN: 80,
+  MAX_TEXT_LEN: 500,
+  MAX_ID_LEN: 128,
+  VALID_ID_REGEX: /^[a-zA-Z0-9_-]+$/,
+} as const;
+
+export const ANIMAL_EMOJIS = [
+  '🦁', '🐯', '🐻', '🐺', '🦊', '🦅',
+  '🦉', '🐬', '🦈', '🐙', '🐼', '🐨',
+  '🐸', '🐢', '🐧', '🦩', '🦄', '🐉',
+  '🐵', '🐘', '🦒', '🐝', '🦋', '🐳',
+] as const;
+
+export interface Clue {
+  q: string;
+  a: string;
+  pts: number;
+  dd: boolean;
+}
+
+export interface Category {
+  title: string;
+  clues: Clue[];
+}
+
+export interface FinalJeopardy {
+  enabled: boolean;
+  category: string;
+  q: string;
+  a: string;
+}
+
+export interface JeopardyGame {
+  id: string | null;
+  ownerId: string | null;
+  title: string;
+  pointStep: number;
+  categories: Category[];
+  finalJeopardy: FinalJeopardy;
+  /** Optional SHA-256 hex lock used strictly for standalone #edit= URLs (never stored in Firestore). */
+  passcodeHash?: string;
+}
+
+export interface CloudGameSummary {
+  id: string;
+  title: string;
+  categoriesCount: number;
+  rowsCount: number;
+  updatedAt: number;
+  playUrl: string;
+  editUrl: string;
+}
+
+export interface LocalHistoryEntry {
+  id: string;
+  title: string;
+  playUrl: string;
+  editUrl: string;
+  categoriesCount: number;
+  rowsCount: number;
+  isCloud: boolean;
+  updatedAt: string;
+}
+
+export interface Team {
+  id: string;
+  name: string;
+  score: number;
+  emoji: string;
+  players: string[];
+}
+
+/**
+ * Maps tile key ("col-row") -> { [teamId]: signedPointsAwarded }.
+ * Kept strictly in client memory for the current live session (never written to Firestore).
+ */
+export type TileAwardMap = Record<string, Record<string, number>>;
+
+/**
+ * Maps teamId -> signed wager delta applied during Final Jeopardy.
+ */
+export type FinalJeopardyAwardMap = Record<string, number>;
+
+export type AppViewMode = 'BUILDER' | 'PLAY';

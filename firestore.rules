@@ -1,0 +1,105 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny all reads and writes by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Reusable Hardened Primitives ----
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidClue(clue) {
+      return clue is map
+        && clue.keys().hasAll(['q', 'a', 'pts', 'dd'])
+        && clue.keys().hasOnly(['q', 'a', 'pts', 'dd'])
+        && clue.q is string && clue.q.size() <= 500
+        && clue.a is string && clue.a.size() <= 500
+        && clue.pts is number && clue.pts >= 0 && clue.pts <= 100000
+        && clue.dd is bool;
+    }
+
+    function isValidCategory(cat) {
+      return cat is map
+        && cat.keys().hasAll(['title', 'clues'])
+        && cat.keys().hasOnly(['title', 'clues'])
+        && cat.title is string && cat.title.size() <= 80
+        && cat.clues is list && cat.clues.size() >= 3 && cat.clues.size() <= 6
+        && isValidClue(cat.clues[0]);
+    }
+
+    function isValidFinalJeopardy(fj) {
+      return fj is map
+        && fj.keys().hasAll(['enabled', 'category', 'q', 'a'])
+        && fj.keys().hasOnly(['enabled', 'category', 'q', 'a'])
+        && fj.enabled is bool
+        && fj.category is string && fj.category.size() <= 120
+        && fj.q is string && fj.q.size() <= 500
+        && fj.a is string && fj.a.size() <= 500;
+    }
+
+    function isValidGame(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'pointStep', 'categories', 'finalJeopardy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'pointStep', 'categories', 'finalJeopardy', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.pointStep is number && data.pointStep >= 50 && data.pointStep <= 1000
+        && data.categories is list && data.categories.size() >= 3 && data.categories.size() <= 7
+        && isValidCategory(data.categories[0])
+        && isValidFinalJeopardy(data.finalJeopardy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /games/{gameId} {
+      // Single-document read allowed by exact valid ID so hosts can open /play/{gameId} on any screen without login.
+      // Contains zero PII (only game board title, categories, clues, and owner UID).
+      allow get: if isValidId(gameId);
+
+      // Listing games is strictly restricted to the signed-in owner's own games.
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+
+      // Creating a game requires verified Google sign-in, strict schema, owner match, and server timestamps.
+      allow create: if isVerifiedUser()
+        && isValidId(gameId)
+        && isValidGame(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      // Updating a game requires verified owner match, strict schema, immutable ownerId/createdAt, server updatedAt, and allowlisted keys.
+      allow update: if isVerifiedUser()
+        && isValidId(gameId)
+        && isValidGame(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'pointStep', 'categories', 'finalJeopardy', 'updatedAt']);
+
+      // Deleting a game requires verified owner match.
+      allow delete: if isVerifiedUser()
+        && isValidId(gameId)
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}

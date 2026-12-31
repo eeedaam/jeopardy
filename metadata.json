@@ -1,0 +1,6 @@
+{
+  "name": "JeopardyHost",
+  "description": "Build custom Jeopardy games, save them to unique URLs, and host live projector-ready trivia rounds with team scoring, Daily Doubles, timers, and Final Jeopardy.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
