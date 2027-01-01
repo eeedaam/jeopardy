@@ -1275,6 +1275,7 @@ export default function App() {
             onImportJsonFile={handleImportJsonFile}
             onOpenSavedModal={() => setSavedModalOpen(true)}
             onSignIn={handleOpenSignIn}
+            onSignOut={handleSignOut}
             onOpenUrl={handleOpenUrl}
           />
         ) : (

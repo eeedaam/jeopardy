@@ -1,5 +1,5 @@
 import { type ChangeEvent, useRef } from 'react';
-import { Minus, Play, Plus, RotateCcw, Upload } from 'lucide-react';
+import { LogOut, Minus, Play, Plus, RotateCcw, Upload } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import {
   GAME_CONSTRAINTS,
@@ -31,6 +31,7 @@ interface BuilderViewProps {
   onImportJsonFile: (file: File) => void;
   onOpenSavedModal: () => void;
   onSignIn: () => void;
+  onSignOut: () => void;
   onOpenUrl: (url: string) => void;
 }
 
@@ -57,6 +58,7 @@ export function BuilderView({
   onImportJsonFile,
   onOpenSavedModal,
   onSignIn,
+  onSignOut,
   onOpenUrl,
 }: BuilderViewProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -491,7 +493,7 @@ export function BuilderView({
             )}
           </div>
 
-          <div className="mt-4 pt-3 border-t border-stage-700/60 flex items-center justify-between">
+          <div className="mt-4 pt-3 border-t border-stage-700/60 flex items-center justify-between gap-3">
             <button
               type="button"
               onClick={onOpenSavedModal}
@@ -499,6 +501,16 @@ export function BuilderView({
             >
               Manage all saved games
             </button>
+            {user && (
+              <button
+                type="button"
+                onClick={onSignOut}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-300 hover:text-white transition-colors cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Sign out
+              </button>
+            )}
           </div>
         </div>
       </section>
