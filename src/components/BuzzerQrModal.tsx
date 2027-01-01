@@ -78,6 +78,13 @@ export function BuzzerQrModal({
               Sign in to Host Buzzers
             </button>
           </div>
+        ) : !buzzerUrl ? (
+          <div className="w-full py-8 flex flex-col items-center gap-3">
+            <Smartphone className="w-8 h-8 text-gold-400 animate-pulse" />
+            <p className="text-sm text-slate-200 max-w-xs leading-relaxed">
+              Connecting your live buzzer room...
+            </p>
+          </div>
         ) : (
           <>
             <p className="text-sm text-slate-200 max-w-xs">

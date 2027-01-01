@@ -42,6 +42,68 @@ interface SelectedGuestIdentity {
 }
 
 const IDENTITY_STORAGE_PREFIX = 'jeopardy_buzzer_identity_';
+const PING_STORAGE_PREFIX = 'jeopardy_ping_v1_';
+
+interface PersistedPingState {
+  count: number;
+  cooldownUntil: number;
+  lastPingAt: number;
+  samples: ClockSyncSample[];
+  offsetMs: number;
+  rttMs: number | null;
+  synced: boolean;
+}
+
+function loadPersistedPingState(roomId: string): PersistedPingState {
+  const empty: PersistedPingState = {
+    count: 0,
+    cooldownUntil: 0,
+    lastPingAt: 0,
+    samples: [],
+    offsetMs: 0,
+    rttMs: null,
+    synced: false,
+  };
+  try {
+    const raw = window.localStorage.getItem(`${PING_STORAGE_PREFIX}${roomId}`);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<PersistedPingState>;
+    const now = Date.now();
+    let count = typeof parsed.count === 'number' && parsed.count >= 0 ? Math.floor(parsed.count) : 0;
+    let cooldownUntil = typeof parsed.cooldownUntil === 'number' ? parsed.cooldownUntil : 0;
+    if (cooldownUntil > 0 && now >= cooldownUntil) {
+      count = 0;
+      cooldownUntil = 0;
+    }
+    return {
+      count,
+      cooldownUntil,
+      lastPingAt: typeof parsed.lastPingAt === 'number' ? parsed.lastPingAt : 0,
+      samples: Array.isArray(parsed.samples)
+        ? parsed.samples.filter(
+            (s): s is ClockSyncSample =>
+              Boolean(s) &&
+              typeof s.offsetMs === 'number' &&
+              typeof s.rttMs === 'number' &&
+              typeof s.takenAtMs === 'number'
+          )
+        : [],
+      offsetMs: typeof parsed.offsetMs === 'number' ? parsed.offsetMs : 0,
+      rttMs: typeof parsed.rttMs === 'number' ? parsed.rttMs : null,
+      synced: Boolean(parsed.synced),
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function savePersistedPingState(roomId: string, state: PersistedPingState): void {
+  try {
+    window.localStorage.setItem(`${PING_STORAGE_PREFIX}${roomId}`, JSON.stringify(state));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function loadSavedIdentity(roomId: string): SelectedGuestIdentity | null {
   try {
@@ -108,7 +170,7 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
   const [rippleKey, setRippleKey] = useState(0);
   const [remoteBuzz, setRemoteBuzz] = useState<BuzzEntry | null>(null);
 
-  // Live server clock-offset sync (NTP-style ping every 3 minutes, piggybacked on claim heartbeat)
+  // Live server clock-offset sync (NTP-style ping every 10 minutes, max 10 pings then 6h cooldown)
   const clockSamplesRef = useRef<ClockSyncSample[]>([]);
   const clockOffsetRef = useRef<number>(0);
   const clockRttRef = useRef<number | null>(null);
@@ -245,18 +307,51 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
   }, [validRoom, room, identity, claims, deviceSessionId, roomId]);
 
   // Send periodic heartbeat while connected so active claims stay locked;
-  // piggyback a live NTP-style server clock-offset ping on join and every 3 minutes.
+  // piggyback a live NTP-style server clock-offset ping on join (if due) and every 10 minutes
+  // up to 10 pings before a 6-hour cooldown.
   useEffect(() => {
     if (!validRoom || !roomExists || !identity) return;
 
     let cancelled = false;
     let fastRetryTimer: number | null = null;
 
+    const hydrated = loadPersistedPingState(roomId);
+    clockSamplesRef.current = hydrated.samples;
+    clockOffsetRef.current = hydrated.offsetMs;
+    clockRttRef.current = hydrated.rttMs;
+    clockSyncedRef.current = hydrated.synced;
+    lastPingAtRef.current = hydrated.lastPingAt;
+
     const runClockPing = async (allowFastRetry: boolean) => {
       if (cancelled) return;
       const now = Date.now();
+      const current = loadPersistedPingState(roomId);
+
+      // Enforce 6-hour cooldown after 10 pings
+      if (current.cooldownUntil > now || current.count >= BUZZER_CONSTRAINTS.SERVER_PING_MAX_COUNT) {
+        return;
+      }
+
+      const nextCount = current.count + 1;
+      const nextCooldownUntil =
+        nextCount >= BUZZER_CONSTRAINTS.SERVER_PING_MAX_COUNT
+          ? now + BUZZER_CONSTRAINTS.SERVER_PING_COOLDOWN_MS
+          : 0;
+
       lastPingAtRef.current = now;
       lastHeartbeatWriteRef.current = now;
+
+      // Record ping attempt immediately so rate/count limits hold even across quick reloads
+      savePersistedPingState(roomId, {
+        count: nextCount,
+        cooldownUntil: nextCooldownUntil,
+        lastPingAt: now,
+        samples: clockSamplesRef.current,
+        offsetMs: clockOffsetRef.current,
+        rttMs: clockRttRef.current,
+        synced: clockSyncedRef.current,
+      });
+
       const sample = await measureServerClockOffset(
         roomId,
         identity.playerKey,
@@ -272,20 +367,47 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
       clockRttRef.current = best.rttMs;
       clockSyncedRef.current = true;
 
-      // If the very first ping hit a cold/slow connection, do one quick warm follow-up.
-      if (allowFastRetry && sample.rttMs > BUZZER_CONSTRAINTS.SERVER_PING_GOOD_RTT_MS) {
+      savePersistedPingState(roomId, {
+        count: nextCount,
+        cooldownUntil: nextCooldownUntil,
+        lastPingAt: now,
+        samples,
+        offsetMs: best.offsetMs,
+        rttMs: best.rttMs,
+        synced: true,
+      });
+
+      // If the very first ping hit a cold/slow connection and budget remains, do one quick warm follow-up.
+      if (
+        allowFastRetry &&
+        sample.rttMs > BUZZER_CONSTRAINTS.SERVER_PING_GOOD_RTT_MS &&
+        nextCount < BUZZER_CONSTRAINTS.SERVER_PING_MAX_COUNT
+      ) {
         fastRetryTimer = window.setTimeout(() => {
           void runClockPing(false);
         }, BUZZER_CONSTRAINTS.SERVER_PING_FAST_RETRY_MS);
       }
     };
 
-    // Reset samples when switching player identity, then ping immediately (zero extra write vs. old heartbeat).
-    clockSamplesRef.current = [];
-    clockOffsetRef.current = 0;
-    clockRttRef.current = null;
-    clockSyncedRef.current = false;
-    void runClockPing(true);
+    const initNow = Date.now();
+    const isInitialDue =
+      !hydrated.synced || initNow - hydrated.lastPingAt >= BUZZER_CONSTRAINTS.SERVER_PING_INTERVAL_MS;
+    const isInCooldown =
+      hydrated.cooldownUntil > initNow || hydrated.count >= BUZZER_CONSTRAINTS.SERVER_PING_MAX_COUNT;
+
+    if (isInitialDue && !isInCooldown) {
+      void runClockPing(true);
+    } else {
+      // Still confirm active claim heartbeat immediately without consuming a ping slot
+      lastHeartbeatWriteRef.current = initNow;
+      void heartbeatPlayerClaim(
+        roomId,
+        identity.playerKey,
+        identity.teamId,
+        identity.playerName,
+        deviceSessionId
+      );
+    }
 
     const heartbeatId = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;

@@ -571,14 +571,16 @@ export default function App() {
         retryTimer = window.setTimeout(() => {
           syncHostBuzzerRoom(buzzerRoomId, payload)
             .then(() => setBuzzerRoomSynced(true))
-            .catch(() => {});
+            .catch(() => {
+              showToast('Could not connect live buzzer room. Please refresh or sign in again.');
+            });
         }, 1500);
       });
 
     return () => {
       if (retryTimer !== null) window.clearTimeout(retryTimer);
     };
-  }, [authReady, viewMode, user, buzzerRoomId, buzzerRoomReady, game.title, activeClueInfo, activeTileEpoch, buzzerQrOpen, teams]);
+  }, [authReady, viewMode, user, buzzerRoomId, buzzerRoomReady, game.title, activeClueInfo, activeTileEpoch, buzzerQrOpen, teams, showToast]);
 
   // Listen for new players joining via mobile /buzzer/:roomId and merge them into live Teams
   useEffect(() => {
