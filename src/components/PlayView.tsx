@@ -11,8 +11,6 @@ import {
   Timer,
   Trophy,
   Users,
-  Volume2,
-  VolumeX,
   X,
   Zap,
 } from 'lucide-react';
@@ -56,7 +54,6 @@ interface PlayViewProps {
   soundEnabled: boolean;
   buzzerUrl: string;
   activeBuzzes: BuzzEntry[];
-  onToggleSound: () => void;
   onOpenHostMenu: () => void;
   onOpenTeamManager: () => void;
   onOpenFinalJeopardy: () => void;
@@ -87,7 +84,6 @@ export function PlayView({
   soundEnabled,
   buzzerUrl,
   activeBuzzes,
-  onToggleSound,
   onOpenHostMenu,
   onOpenTeamManager,
   onOpenFinalJeopardy,
@@ -328,40 +324,22 @@ export function PlayView({
             <Menu className="w-4 h-4" />
             <span className="hidden sm:inline">Menu</span>
           </button>
-          <button
-            type="button"
-            onClick={onToggleSound}
-            title={soundEnabled ? 'Mute sound effects' : 'Enable sound effects'}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-stage-850 border border-stage-700 text-xs font-semibold text-slate-200 hover:bg-stage-800 transition-colors whitespace-nowrap cursor-pointer"
-          >
-            {soundEnabled ? <Volume2 className="w-4 h-4 text-gold-400" /> : <VolumeX className="w-4 h-4 text-slate-500" />}
-            <span className="hidden sm:inline">{soundEnabled ? 'Sound On' : 'Muted'}</span>
-          </button>
-        </div>
-
-        <div className="flex items-center justify-center gap-3 min-w-0 flex-1">
-          <h1 className="font-display-board text-3xl sm:text-4xl font-black uppercase tracking-wide text-gold-400 truncate text-center">
-            {game.title || 'Jeopardy'}
-          </h1>
           {buzzerUrl && (
             <button
               type="button"
               onClick={onOpenBuzzerQr}
+              aria-label="Enlarge buzzer QR code"
               title="Click to enlarge buzzer QR code"
-              className="shrink-0 bg-white rounded-md p-1 flex items-center gap-1.5 border border-gold-400/90 shadow-md hover:scale-105 transition-transform cursor-pointer"
+              className="shrink-0 bg-white rounded-md p-1 flex items-center justify-center border border-gold-400/90 shadow-md hover:scale-105 transition-transform cursor-pointer"
             >
-              <QRCodeSVG value={buzzerUrl} size={34} level="L" includeMargin={false} />
-              <span className="hidden sm:flex flex-col text-left leading-none pr-0.5">
-                <span className="text-[9px] font-black uppercase tracking-wider text-stage-950">
-                  Buzz
-                </span>
-                <span className="text-[8px] font-bold uppercase tracking-wide text-blue-700">
-                  QR
-                </span>
-              </span>
+              <QRCodeSVG value={buzzerUrl} size={32} level="L" includeMargin={false} />
             </button>
           )}
         </div>
+
+        <h1 className="font-display-board text-3xl sm:text-4xl font-black uppercase tracking-wide text-gold-400 truncate text-center flex-1">
+          {game.title || 'Jeopardy'}
+        </h1>
 
         <div className="flex items-center gap-2 shrink-0">
           {game.finalJeopardy.enabled && (

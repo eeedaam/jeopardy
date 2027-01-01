@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Plus, Trash2, UserPlus, X } from 'lucide-react';
-import { ANIMAL_EMOJIS, type Team } from '../types/game';
+import { ANIMAL_EMOJIS, BUZZER_CONSTRAINTS, type Team } from '../types/game';
+import { validatePlayerName } from '../lib/buzzerService';
 
 interface TeamManagerModalProps {
   open: boolean;
@@ -29,12 +30,47 @@ export function TeamManagerModal({
 }: TeamManagerModalProps) {
   const [emojiPickerTeamId, setEmojiPickerTeamId] = useState<string | null>(null);
   const [playerDrafts, setPlayerDrafts] = useState<Record<string, string>>({});
+  const [playerErrors, setPlayerErrors] = useState<Record<string, string>>({});
 
   if (!open) return null;
 
+  const totalPlayers = teams.reduce((sum, t) => sum + t.players.length, 0);
+  const atPlayerLimit = totalPlayers >= BUZZER_CONSTRAINTS.MAX_PLAYERS;
+  const atTeamLimit = teams.length >= BUZZER_CONSTRAINTS.MAX_TEAMS;
+
   const submitPlayer = (teamId: string) => {
-    const trimmed = (playerDrafts[teamId] ?? '').trim();
-    if (!trimmed) return;
+    if (atPlayerLimit) {
+      setPlayerErrors((prev) => ({
+        ...prev,
+        [teamId]: `Maximum of ${BUZZER_CONSTRAINTS.MAX_PLAYERS} players reached.`,
+      }));
+      return;
+    }
+
+    const raw = playerDrafts[teamId] ?? '';
+    const err = validatePlayerName(raw);
+    if (err) {
+      setPlayerErrors((prev) => ({ ...prev, [teamId]: err }));
+      return;
+    }
+
+    const trimmed = raw.trim();
+    const existsAnywhere = teams.some((t) =>
+      t.players.some((p) => p.trim().toLowerCase() === trimmed.toLowerCase())
+    );
+    if (existsAnywhere) {
+      setPlayerErrors((prev) => ({
+        ...prev,
+        [teamId]: 'That player name is already taken.',
+      }));
+      return;
+    }
+
+    setPlayerErrors((prev) => {
+      const next = { ...prev };
+      delete next[teamId];
+      return next;
+    });
     onAddPlayer(teamId, trimmed);
     setPlayerDrafts((prev) => ({ ...prev, [teamId]: '' }));
   };
@@ -53,16 +89,16 @@ export function TeamManagerModal({
             <h2 className="font-display-board text-3xl font-bold text-gold-400 leading-none">
               Teams &amp; Players
             </h2>
-            <p className="text-xs text-slate-400 mt-1">
-              Name your teams, choose an animal mascot, and add players to each roster.
+            <p className="text-xs text-slate-400 mt-1 tabular-nums">
+              {teams.length}/{BUZZER_CONSTRAINTS.MAX_TEAMS} teams · {totalPlayers}/{BUZZER_CONSTRAINTS.MAX_PLAYERS} players · Unique names up to {BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN} chars
             </p>
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onAddTeam}
-              disabled={teams.length >= 10}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-gold-500 text-stage-950 text-xs font-bold hover:bg-gold-400 disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
+              disabled={atTeamLimit}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-gold-500 text-stage-950 text-xs font-bold hover:bg-gold-400 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
               Add Team
@@ -94,6 +130,7 @@ export function TeamManagerModal({
           ) : (
             teams.map((team, idx) => {
               const pickerOpen = emojiPickerTeamId === team.id;
+              const teamError = playerErrors[team.id];
               return (
                 <div
                   key={team.id}
@@ -180,11 +217,14 @@ export function TeamManagerModal({
                           >
                             <input
                               type="text"
-                              maxLength={40}
+                              maxLength={BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN}
                               value={player}
-                              onChange={(e) =>
-                                onRenamePlayer(team.id, pIdx, e.target.value)
-                              }
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val.length <= BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN) {
+                                  onRenamePlayer(team.id, pIdx, val);
+                                }
+                              }}
                               aria-label={`Player ${pIdx + 1} on ${team.name}`}
                               className="flex-1 min-w-0 bg-transparent text-xs font-medium text-slate-100 focus:outline-none"
                             />
@@ -204,32 +244,50 @@ export function TeamManagerModal({
                     <div className="flex items-center gap-2">
                       <input
                         type="text"
-                        maxLength={40}
+                        maxLength={BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN}
+                        disabled={atPlayerLimit}
                         value={playerDrafts[team.id] ?? ''}
-                        onChange={(e) =>
+                        onChange={(e) => {
                           setPlayerDrafts((prev) => ({
                             ...prev,
                             [team.id]: e.target.value,
-                          }))
-                        }
+                          }));
+                          if (playerErrors[team.id]) {
+                            setPlayerErrors((prev) => {
+                              const next = { ...prev };
+                              delete next[team.id];
+                              return next;
+                            });
+                          }
+                        }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter') {
                             e.preventDefault();
                             submitPlayer(team.id);
                           }
                         }}
-                        placeholder="Add player name and press Enter..."
-                        className="flex-1 bg-stage-850 border border-stage-700 rounded-lg px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-gold-500"
+                        placeholder={
+                          atPlayerLimit
+                            ? 'Player limit reached (50 max)'
+                            : `Add player name (max ${BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN} chars)...`
+                        }
+                        className="flex-1 bg-stage-850 border border-stage-700 rounded-lg px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-gold-500 disabled:opacity-50"
                       />
                       <button
                         type="button"
+                        disabled={atPlayerLimit}
                         onClick={() => submitPlayer(team.id)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-stage-800 border border-stage-600 text-xs font-semibold text-white hover:bg-stage-700 transition-colors whitespace-nowrap cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-stage-800 border border-stage-600 text-xs font-semibold text-white hover:bg-stage-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer"
                       >
                         <UserPlus className="w-3.5 h-3.5" />
                         Add
                       </button>
                     </div>
+                    {teamError && (
+                      <p className="text-[11px] font-semibold text-rose-400">
+                        {teamError}
+                      </p>
+                    )}
                   </div>
                 </div>
               );

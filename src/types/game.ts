@@ -94,8 +94,10 @@ export const BUZZER_CONSTRAINTS = {
   MIN_ROOM_ID_LEN: 6,
   MAX_ROOM_ID_LEN: 128,
   MAX_TEAMS: 10,
-  MAX_PLAYERS_PER_TEAM: 30,
-  MAX_PLAYER_NAME_LEN: 50,
+  MAX_PLAYERS: 50,
+  MAX_PLAYERS_PER_TEAM: 50,
+  MAX_PLAYER_NAME_LEN: 20,
+  PLAYER_NAME_REGEX: /^[a-zA-Z0-9 '\-.]+$/,
   MAX_TEAM_NAME_LEN: 60,
   MAX_TEAM_ID_LEN: 80,
   MAX_EMOJI_LEN: 16,
@@ -128,6 +130,14 @@ export interface RoomPlayerJoin {
   id: string;
   teamId: string;
   playerName: string;
+}
+
+export interface PlayerClaim {
+  playerKey: string;
+  active: boolean;
+  sessionId: string;
+  playerName: string;
+  teamId: string;
 }
 
 export interface BuzzEntry {

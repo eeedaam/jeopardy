@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
-import { Copy, Edit3, Plus, QrCode, RotateCcw, Trophy, Users, X } from 'lucide-react';
+import { Copy, Edit3, Plus, QrCode, RotateCcw, Trophy, Users, Volume2, VolumeX, X } from 'lucide-react';
 
 interface HostMenuModalProps {
   open: boolean;
   canEditDirect: boolean;
+  soundEnabled: boolean;
+  onToggleSound: () => void;
   onClose: () => void;
   onEditGame: () => void;
   onDuplicateGame: () => void;
@@ -18,6 +20,8 @@ interface HostMenuModalProps {
 export function HostMenuModal({
   open,
   canEditDirect,
+  soundEnabled,
+  onToggleSound,
   onClose,
   onEditGame,
   onDuplicateGame,
@@ -138,6 +142,23 @@ export function HostMenuModal({
           >
             <QrCode className="w-4 h-4 text-sky-400" />
             Copy Buzzer URL
+          </button>
+          <button
+            type="button"
+            onClick={onToggleSound}
+            className="w-full inline-flex items-center justify-between gap-2.5 px-4 py-2.5 rounded-lg bg-stage-800 border border-stage-700 text-sm font-semibold text-white hover:bg-stage-700 transition-colors cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-2.5">
+              {soundEnabled ? (
+                <Volume2 className="w-4 h-4 text-gold-400" />
+              ) : (
+                <VolumeX className="w-4 h-4 text-slate-500" />
+              )}
+              <span>Sound Effects</span>
+            </span>
+            <span className={`text-xs font-bold uppercase tracking-wider ${soundEnabled ? 'text-gold-400' : 'text-slate-400'}`}>
+              {soundEnabled ? 'On' : 'Muted'}
+            </span>
           </button>
           <div className="pt-2 mt-1 border-t border-stage-700/70">
             <button

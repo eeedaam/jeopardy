@@ -1,20 +1,26 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, Check, Plus, UserPlus, Zap } from 'lucide-react';
+import { ArrowLeft, Check, Lock, Plus, UserPlus, Zap } from 'lucide-react';
 import {
   BUZZER_CONSTRAINTS,
   type BuzzEntry,
   type BuzzerRoomState,
+  type PlayerClaim,
   type RoomPlayerJoin,
 } from '../types/game';
 import {
+  claimPlayerSlot,
   formatBuzzTime,
+  getOrCreateGuestSessionId,
   isValidRoomId,
   joinRoomAsNewPlayer,
+  releasePlayerSlot,
   submitBuzz,
   subscribeBuzzerRoom,
+  subscribeRoomClaims,
   subscribeRoomPlayers,
   subscribeTileBuzzes,
   toSafePlayerKey,
+  validatePlayerName,
 } from '../lib/buzzerService';
 import { playSound } from '../lib/audio';
 
@@ -62,8 +68,11 @@ interface BuzzerViewProps {
 
 export function BuzzerView({ roomId }: BuzzerViewProps) {
   const validRoom = isValidRoomId(roomId);
+  const deviceSessionId = useMemo(() => getOrCreateGuestSessionId(), []);
+
   const [room, setRoom] = useState<BuzzerRoomState | null>(null);
   const [roomJoins, setRoomJoins] = useState<RoomPlayerJoin[]>([]);
+  const [claims, setClaims] = useState<Record<string, PlayerClaim>>({});
   const [loading, setLoading] = useState(validRoom);
   const [loadError, setLoadError] = useState<string | null>(
     validRoom ? null : 'Invalid buzzer link. Please scan the QR code on the host screen.'
@@ -72,6 +81,10 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
   const [identity, setIdentity] = useState<SelectedGuestIdentity | null>(() =>
     validRoom ? loadSavedIdentity(roomId) : null
   );
+
+  // Selection / Join errors & loading
+  const [selectError, setSelectError] = useState<string | null>(null);
+  const [claimingKey, setClaimingKey] = useState<string | null>(null);
 
   // Add new player form state
   const [addingNew, setAddingNew] = useState(false);
@@ -87,7 +100,7 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
   const [rippleKey, setRippleKey] = useState(0);
   const [remoteBuzz, setRemoteBuzz] = useState<BuzzEntry | null>(null);
 
-  // Subscribe to room state and guest joins
+  // Subscribe to room state, guest joins, and active player claims
   useEffect(() => {
     if (!validRoom) return;
     let firstSnap = true;
@@ -112,12 +125,25 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
     );
 
     const unsubPlayers = subscribeRoomPlayers(roomId, setRoomJoins);
+    const unsubClaims = subscribeRoomClaims(roomId, setClaims);
 
     return () => {
       unsubRoom();
       unsubPlayers();
+      unsubClaims();
     };
   }, [roomId, validRoom]);
+
+  // If this device has a saved identity on reload, ensure claim is still ours
+  useEffect(() => {
+    if (!validRoom || !room || !identity) return;
+    const currentClaim = claims[identity.playerKey];
+    if (currentClaim && currentClaim.active && currentClaim.sessionId !== deviceSessionId) {
+      setIdentity(null);
+      saveIdentity(null, roomId);
+      setSelectError(`${identity.playerName} is currently selected on another device.`);
+    }
+  }, [validRoom, room, identity, claims, deviceSessionId, roomId]);
 
   // Reset local press whenever the host advances to a new tile epoch
   const activeTileEpoch = room?.activeTileEpoch ?? 0;
@@ -136,25 +162,56 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
     return unsub;
   }, [validRoom, roomId, room, identity, activeTileEpoch]);
 
-  // Merge host-synced teams with any just-joined guest players so everyone appears instantly
+  // Merge host-synced teams with any just-joined guest players (unique globally, capped at 50)
   const mergedTeams = useMemo(() => {
-    const base = (room?.teams ?? []).map((t) => ({
+    const base = (room?.teams ?? []).slice(0, BUZZER_CONSTRAINTS.MAX_TEAMS).map((t) => ({
       ...t,
       players: [...t.players],
     }));
 
+    const seenNames = new Set<string>();
+    let totalCount = 0;
+    for (const t of base) {
+      t.players = t.players.filter((p) => {
+        const lower = p.trim().toLowerCase();
+        if (!lower || seenNames.has(lower) || totalCount >= BUZZER_CONSTRAINTS.MAX_PLAYERS) {
+          return false;
+        }
+        seenNames.add(lower);
+        totalCount++;
+        return true;
+      });
+    }
+
     const byId = new Map(base.map((t) => [t.id, t]));
     for (const join of roomJoins) {
+      if (totalCount >= BUZZER_CONSTRAINTS.MAX_PLAYERS) break;
       const target = byId.get(join.teamId);
       if (!target) continue;
-      const lower = join.playerName.trim().toLowerCase();
-      if (!lower) continue;
-      if (!target.players.some((p) => p.trim().toLowerCase() === lower)) {
-        target.players.push(join.playerName.trim());
-      }
+      const cleanName = join.playerName.trim();
+      const lower = cleanName.toLowerCase();
+      if (!lower || seenNames.has(lower)) continue;
+      seenNames.add(lower);
+      target.players.push(cleanName);
+      totalCount++;
     }
     return base;
   }, [room?.teams, roomJoins]);
+
+  const totalPlayers = useMemo(
+    () => mergedTeams.reduce((sum, t) => sum + t.players.length, 0),
+    [mergedTeams]
+  );
+
+  const allExistingNamesLower = useMemo(() => {
+    const set = new Set<string>();
+    for (const t of mergedTeams) {
+      for (const p of t.players) {
+        set.add(p.trim().toLowerCase());
+      }
+    }
+    return set;
+  }, [mergedTeams]);
 
   // Default selected team ID when opening Add New Player form
   useEffect(() => {
@@ -179,30 +236,58 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
     }
   }, [mergedTeams, identity, roomId]);
 
-  const handleSelectExisting = (teamId: string, playerName: string) => {
+  const handleSelectExisting = async (teamId: string, playerName: string) => {
     const team = mergedTeams.find((t) => t.id === teamId);
     if (!team) return;
-    const next: SelectedGuestIdentity = {
-      roomId,
-      teamId: team.id,
-      teamName: team.name,
-      teamEmoji: team.emoji,
-      playerName,
-      playerKey: toSafePlayerKey(team.id, playerName),
-    };
-    setIdentity(next);
-    saveIdentity(next, roomId);
-    setAddingNew(false);
+    const playerKey = toSafePlayerKey(team.id, playerName);
+    setSelectError(null);
+    setClaimingKey(playerKey);
+
+    try {
+      await claimPlayerSlot(roomId, playerKey, team.id, playerName, deviceSessionId);
+      const next: SelectedGuestIdentity = {
+        roomId,
+        teamId: team.id,
+        teamName: team.name,
+        teamEmoji: team.emoji,
+        playerName,
+        playerKey,
+      };
+      setIdentity(next);
+      saveIdentity(next, roomId);
+      setAddingNew(false);
+    } catch (err) {
+      if (err instanceof Error && err.message === 'TAKEN') {
+        setSelectError(`${playerName} is already selected on another device.`);
+      } else {
+        setSelectError('Could not select this player right now. Please try again.');
+      }
+    } finally {
+      setClaimingKey(null);
+    }
   };
 
   const handleCreateAndJoin = async (e: React.FormEvent) => {
     e.preventDefault();
     setJoinError(null);
-    const trimmed = newPlayerName.trim().slice(0, BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN);
-    if (!trimmed) {
-      setJoinError('Please enter your name.');
+
+    if (totalPlayers >= BUZZER_CONSTRAINTS.MAX_PLAYERS) {
+      setJoinError(`This game already has the maximum of ${BUZZER_CONSTRAINTS.MAX_PLAYERS} players.`);
       return;
     }
+
+    const nameErr = validatePlayerName(newPlayerName);
+    if (nameErr) {
+      setJoinError(nameErr);
+      return;
+    }
+
+    const trimmed = newPlayerName.trim();
+    if (allExistingNamesLower.has(trimmed.toLowerCase())) {
+      setJoinError('That player name is already taken. Please pick a unique name.');
+      return;
+    }
+
     const targetTeam = mergedTeams.find((t) => t.id === selectedTeamId);
     if (!targetTeam) {
       setJoinError('Please select a team.');
@@ -211,36 +296,52 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
 
     setJoining(true);
     try {
-      const alreadyExists = targetTeam.players.some(
-        (p) => p.trim().toLowerCase() === trimmed.toLowerCase()
-      );
-      if (!alreadyExists) {
-        await joinRoomAsNewPlayer(roomId, targetTeam.id, trimmed);
-      }
+      const playerKey = toSafePlayerKey(targetTeam.id, trimmed);
+      await claimPlayerSlot(roomId, playerKey, targetTeam.id, trimmed, deviceSessionId);
+      await joinRoomAsNewPlayer(roomId, targetTeam.id, trimmed);
+
       const next: SelectedGuestIdentity = {
         roomId,
         teamId: targetTeam.id,
         teamName: targetTeam.name,
         teamEmoji: targetTeam.emoji,
         playerName: trimmed,
-        playerKey: toSafePlayerKey(targetTeam.id, trimmed),
+        playerKey,
       };
       setIdentity(next);
       saveIdentity(next, roomId);
       setNewPlayerName('');
       setAddingNew(false);
-    } catch {
-      setJoinError('Could not join right now. Please try again.');
+    } catch (err) {
+      if (err instanceof Error && err.message === 'TAKEN') {
+        setJoinError('That player name is already taken. Please pick a unique name.');
+      } else if (err instanceof Error && err.message) {
+        setJoinError(err.message);
+      } else {
+        setJoinError('Could not join right now. Please try again.');
+      }
     } finally {
       setJoining(false);
     }
   };
 
-  const handleSwitchPlayer = () => {
+  const handleSwitchPlayer = async () => {
+    const prev = identity;
     setIdentity(null);
     saveIdentity(null, roomId);
     setLocalPress(null);
     setRemoteBuzz(null);
+    setSelectError(null);
+
+    if (prev) {
+      await releasePlayerSlot(
+        roomId,
+        prev.playerKey,
+        prev.teamId,
+        prev.playerName,
+        deviceSessionId
+      );
+    }
   };
 
   const hasActiveClue = Boolean(room && room.activeTileKey && !room.awaitingWager);
@@ -307,6 +408,8 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
     );
   }
 
+  const atPlayerLimit = totalPlayers >= BUZZER_CONSTRAINTS.MAX_PLAYERS;
+
   /* ---------------- Screen 1: Pick Existing Player OR Add New Player ---------------- */
   if (!identity) {
     return (
@@ -319,6 +422,9 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
             <h1 className="font-display-board text-4xl font-black text-white uppercase tracking-wide mt-0.5">
               {addingNew ? 'Add Yourself' : 'Who Are You?'}
             </h1>
+            <p className="text-xs text-slate-400 mt-1 tabular-nums">
+              {totalPlayers}/{BUZZER_CONSTRAINTS.MAX_PLAYERS} players
+            </p>
           </header>
 
           {mergedTeams.length === 0 ? (
@@ -346,19 +452,30 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
               </button>
 
               <div className="flex flex-col gap-1.5">
-                <label htmlFor="guest-name-input" className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                  Your Name
-                </label>
+                <div className="flex items-center justify-between">
+                  <label htmlFor="guest-name-input" className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                    Your Name
+                  </label>
+                  <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                    {newPlayerName.length}/{BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN}
+                  </span>
+                </div>
                 <input
                   id="guest-name-input"
                   type="text"
                   maxLength={BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN}
                   value={newPlayerName}
-                  onChange={(e) => setNewPlayerName(e.target.value)}
+                  onChange={(e) => {
+                    setNewPlayerName(e.target.value);
+                    if (joinError) setJoinError(null);
+                  }}
                   placeholder="Enter your name"
                   autoFocus
                   className="w-full bg-stage-950 border border-stage-600 rounded-xl px-4 py-3 text-base font-semibold text-white placeholder:text-slate-500 focus:outline-none focus:border-gold-400"
                 />
+                <p className="text-[11px] text-slate-400">
+                  Letters, numbers, spaces, hyphens (-), apostrophes (&apos;), or periods (.).
+                </p>
               </div>
 
               <div className="flex flex-col gap-2">
@@ -400,7 +517,7 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
 
               <button
                 type="submit"
-                disabled={joining}
+                disabled={joining || atPlayerLimit}
                 className="w-full inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-xl bg-gold-500 text-stage-950 text-base font-black hover:bg-gold-400 disabled:opacity-50 transition-colors cursor-pointer"
               >
                 <UserPlus className="w-5 h-5" />
@@ -411,12 +528,22 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
             <>
               <button
                 type="button"
-                onClick={() => setAddingNew(true)}
-                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-xl bg-gold-500 text-stage-950 text-base font-black hover:bg-gold-400 transition-colors shadow-lg cursor-pointer"
+                disabled={atPlayerLimit}
+                onClick={() => {
+                  setSelectError(null);
+                  setAddingNew(true);
+                }}
+                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-xl bg-gold-500 text-stage-950 text-base font-black hover:bg-gold-400 disabled:opacity-45 disabled:cursor-not-allowed transition-colors shadow-lg cursor-pointer"
               >
                 <Plus className="w-5 h-5" />
-                Add New Player
+                {atPlayerLimit ? 'Player Limit Reached (50 Max)' : 'Add New Player'}
               </button>
+
+              {selectError && (
+                <p className="text-xs font-semibold text-rose-300 bg-rose-950/60 border border-rose-500/40 rounded-xl px-4 py-2.5 text-center">
+                  {selectError}
+                </p>
+              )}
 
               <div className="flex flex-col gap-3 pb-6">
                 {mergedTeams.map((team) => (
@@ -436,29 +563,54 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
                     {team.players.length === 0 ? (
                       <button
                         type="button"
+                        disabled={atPlayerLimit}
                         onClick={() => {
                           setSelectedTeamId(team.id);
+                          setSelectError(null);
                           setAddingNew(true);
                         }}
-                        className="w-full py-2.5 px-3 rounded-xl bg-stage-900 border border-dashed border-stage-600 text-xs font-semibold text-slate-300 hover:border-gold-400 hover:text-gold-400 transition-colors cursor-pointer"
+                        className="w-full py-2.5 px-3 rounded-xl bg-stage-900 border border-dashed border-stage-600 text-xs font-semibold text-slate-300 hover:border-gold-400 hover:text-gold-400 disabled:opacity-40 transition-colors cursor-pointer"
                       >
-                        No players yet — tap to join {team.name}
+                        {atPlayerLimit
+                          ? 'No players on this team'
+                          : `No players yet — tap to join ${team.name}`}
                       </button>
                     ) : (
                       <div className="grid grid-cols-1 gap-2">
-                        {team.players.map((playerName, idx) => (
-                          <button
-                            key={`${team.id}-p-${idx}-${playerName}`}
-                            type="button"
-                            onClick={() => handleSelectExisting(team.id, playerName)}
-                            className="w-full flex items-center justify-between px-4 py-3 rounded-xl bg-stage-900 border border-stage-700 text-left text-base font-semibold text-white hover:bg-blue-700/40 hover:border-gold-400 transition-colors cursor-pointer"
-                          >
-                            <span className="truncate">{playerName}</span>
-                            <span className="text-xs font-bold text-gold-400 uppercase tracking-wider shrink-0 ml-2">
-                              Select
-                            </span>
-                          </button>
-                        ))}
+                        {team.players.map((playerName, idx) => {
+                          const pKey = toSafePlayerKey(team.id, playerName);
+                          const claim = claims[pKey];
+                          const isTakenByOther = Boolean(
+                            claim && claim.active && claim.sessionId !== deviceSessionId
+                          );
+                          const isBusy = claimingKey === pKey;
+
+                          return (
+                            <button
+                              key={`${team.id}-p-${idx}-${playerName}`}
+                              type="button"
+                              disabled={isTakenByOther || Boolean(claimingKey)}
+                              onClick={() => handleSelectExisting(team.id, playerName)}
+                              className={`w-full flex items-center justify-between px-4 py-3 rounded-xl border text-left text-base font-semibold transition-colors ${
+                                isTakenByOther
+                                  ? 'bg-stage-900/50 border-stage-800 text-slate-500 cursor-not-allowed'
+                                  : 'bg-stage-900 border-stage-700 text-white hover:bg-blue-700/40 hover:border-gold-400 cursor-pointer'
+                              }`}
+                            >
+                              <span className="truncate">{playerName}</span>
+                              {isTakenByOther ? (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-500 uppercase tracking-wider shrink-0 ml-2">
+                                  <Lock className="w-3.5 h-3.5" />
+                                  In Use
+                                </span>
+                              ) : (
+                                <span className="text-xs font-bold text-gold-400 uppercase tracking-wider shrink-0 ml-2">
+                                  {isBusy ? '...' : 'Select'}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                   </div>

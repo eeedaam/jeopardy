@@ -5,9 +5,11 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
+  updateDoc,
   where,
 } from 'firebase/firestore';
 import {
@@ -16,13 +18,48 @@ import {
   type BuzzEntry,
   type BuzzerRoomState,
   type BuzzerRoomTeam,
+  type PlayerClaim,
   type RoomPlayerJoin,
   type Team,
 } from '../types/game';
 import { db, handleFirestoreError, OperationType } from './firebase';
 
 const ROOM_SESSION_PREFIX = 'jeopardy_buzzer_room_';
+const GUEST_DEVICE_KEY = 'jeopardy_buzzer_device_id';
 const ALPHABET = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export function getOrCreateGuestSessionId(): string {
+  try {
+    const existing = window.localStorage.getItem(GUEST_DEVICE_KEY);
+    if (existing && existing.length >= 8 && existing.length <= 64) {
+      return existing;
+    }
+    const created = `dev_${generateRoomId(16)}`;
+    window.localStorage.setItem(GUEST_DEVICE_KEY, created);
+    return created;
+  } catch {
+    return `dev_${generateRoomId(16)}`;
+  }
+}
+
+export function validatePlayerName(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'Please enter a player name.';
+  if (trimmed.length > BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN) {
+    return `Player name must be ${BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN} characters or fewer.`;
+  }
+  if (!BUZZER_CONSTRAINTS.PLAYER_NAME_REGEX.test(trimmed)) {
+    return "Use only letters, numbers, spaces, hyphens (-), apostrophes ('), or periods (.).";
+  }
+  return null;
+}
+
+export function sanitizePlayerName(raw: string): string {
+  return raw
+    .replace(/[^a-zA-Z0-9 '\-.]/g, '')
+    .trim()
+    .slice(0, BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN);
+}
 
 export function generateRoomId(length = 10): string {
   const bytes = new Uint8Array(length);
@@ -130,15 +167,24 @@ export function toSafePlayerKey(teamId: string, playerName: string): string {
 }
 
 function sanitizeRoomTeams(teams: Team[]): BuzzerRoomTeam[] {
-  return teams.slice(0, BUZZER_CONSTRAINTS.MAX_TEAMS).map((team) => ({
-    id: (team.id || 'team').slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_ID_LEN),
-    name: (team.name.trim() || 'Team').slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_NAME_LEN),
-    emoji: (team.emoji || '🎯').slice(0, BUZZER_CONSTRAINTS.MAX_EMOJI_LEN),
-    players: team.players
-      .map((p) => p.trim().slice(0, BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN))
-      .filter(Boolean)
-      .slice(0, BUZZER_CONSTRAINTS.MAX_PLAYERS_PER_TEAM),
-  }));
+  let remainingPlayers: number = BUZZER_CONSTRAINTS.MAX_PLAYERS;
+  return teams.slice(0, BUZZER_CONSTRAINTS.MAX_TEAMS).map((team) => {
+    const allowedPlayers: string[] = [];
+    for (const raw of team.players) {
+      if (remainingPlayers <= 0) break;
+      const clean = sanitizePlayerName(raw);
+      if (clean) {
+        allowedPlayers.push(clean);
+        remainingPlayers--;
+      }
+    }
+    return {
+      id: (team.id || 'team').slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_ID_LEN),
+      name: (team.name.trim() || 'Team').slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_NAME_LEN),
+      emoji: (team.emoji || '🎯').slice(0, BUZZER_CONSTRAINTS.MAX_EMOJI_LEN),
+      players: allowedPlayers,
+    };
+  });
 }
 
 export interface HostRoomSyncPayload {
@@ -295,15 +341,107 @@ export function subscribeTileBuzzes(
   );
 }
 
+export function subscribeRoomClaims(
+  roomId: string,
+  onClaims: (claims: Record<string, PlayerClaim>) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const path = `rooms/${roomId}/claims`;
+  const q = query(collection(db, 'rooms', roomId, 'claims'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const map: Record<string, PlayerClaim> = {};
+      for (const docSnap of snap.docs) {
+        const d = docSnap.data();
+        map[docSnap.id] = {
+          playerKey: docSnap.id,
+          active: Boolean(d.active),
+          sessionId: typeof d.sessionId === 'string' ? d.sessionId : '',
+          playerName: typeof d.playerName === 'string' ? d.playerName : '',
+          teamId: typeof d.teamId === 'string' ? d.teamId : '',
+        };
+      }
+      onClaims(map);
+    },
+    (error) => {
+      console.warn('Room claims listener error:', path, error);
+      onError?.(error);
+    }
+  );
+}
+
+/**
+ * Atomically claims a player slot for this device so two guests cannot select the same player.
+ * Throws Error('TAKEN') if another active device currently holds this player.
+ */
+export async function claimPlayerSlot(
+  roomId: string,
+  playerKey: string,
+  teamId: string,
+  playerName: string,
+  sessionId: string
+): Promise<void> {
+  const safeName = sanitizePlayerName(playerName);
+  const safeTeamId = teamId.slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_ID_LEN);
+  const safeKey = playerKey.slice(0, GAME_CONSTRAINTS.MAX_ID_LEN);
+  const claimRef = doc(db, 'rooms', roomId, 'claims', safeKey);
+
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(claimRef);
+    if (snap.exists()) {
+      const data = snap.data();
+      if (data.active === true && data.sessionId !== sessionId) {
+        throw new Error('TAKEN');
+      }
+    }
+    tx.set(claimRef, {
+      active: true,
+      sessionId: sessionId.slice(0, 64),
+      playerName: safeName,
+      teamId: safeTeamId,
+      updatedAt: serverTimestamp(),
+    });
+  });
+}
+
+export async function releasePlayerSlot(
+  roomId: string,
+  playerKey: string,
+  teamId: string,
+  playerName: string,
+  sessionId: string
+): Promise<void> {
+  const safeName = sanitizePlayerName(playerName);
+  const safeTeamId = teamId.slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_ID_LEN);
+  const safeKey = playerKey.slice(0, GAME_CONSTRAINTS.MAX_ID_LEN);
+  const claimRef = doc(db, 'rooms', roomId, 'claims', safeKey);
+  try {
+    await updateDoc(claimRef, {
+      active: false,
+      sessionId: sessionId.slice(0, 64),
+      playerName: safeName || 'Player',
+      teamId: safeTeamId,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Ignore if already released or missing
+  }
+}
+
 export async function joinRoomAsNewPlayer(
   roomId: string,
   teamId: string,
   playerName: string
 ): Promise<string> {
-  const safeName = playerName.trim().slice(0, BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN);
+  const validationErr = validatePlayerName(playerName);
+  if (validationErr) {
+    throw new Error(validationErr);
+  }
+  const safeName = playerName.trim();
   const safeTeamId = teamId.slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_ID_LEN);
-  if (!safeName || !safeTeamId) {
-    throw new Error('Player name and team are required.');
+  if (!safeTeamId) {
+    throw new Error('Please choose a team.');
   }
   const playerId = `${Date.now().toString(36)}_${generateRoomId(6)}`;
   const path = `rooms/${roomId}/players/${playerId}`;
@@ -334,12 +472,13 @@ export async function submitBuzz(roomId: string, input: SubmitBuzzInput): Promis
   const playerKey = input.playerKey.slice(0, GAME_CONSTRAINTS.MAX_ID_LEN);
   const buzzId = `${epochInt}_${playerKey}`;
   const path = `rooms/${roomId}/buzzes/${buzzId}`;
+  const safeName = sanitizePlayerName(input.playerName) || 'Player';
 
   try {
     await setDoc(doc(db, 'rooms', roomId, 'buzzes', buzzId), {
       tileEpoch: epochInt,
       playerKey,
-      playerName: input.playerName.trim().slice(0, BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN) || 'Player',
+      playerName: safeName,
       teamId: input.teamId.slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_ID_LEN) || 'team',
       teamName: input.teamName.trim().slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_NAME_LEN) || 'Team',
       teamEmoji: input.teamEmoji.slice(0, BUZZER_CONSTRAINTS.MAX_EMOJI_LEN) || '🎯',

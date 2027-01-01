@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
+import { Lock } from 'lucide-react';
 import {
   ANIMAL_EMOJIS,
+  BUZZER_CONSTRAINTS,
   GAME_CONSTRAINTS,
   type AppViewMode,
   type BuzzEntry,
@@ -107,7 +109,12 @@ export default function App() {
   const [resultsOpen, setResultsOpen] = useState(false);
   const [confirmNewBlankOpen, setConfirmNewBlankOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [pendingAfterAuth, setPendingAfterAuth] = useState<'NONE' | 'SAVE_CLOUD' | 'SAVE_AND_RESET'>('NONE');
+  const [pendingAfterAuth, setPendingAfterAuth] = useState<'NONE' | 'SAVE_CLOUD' | 'SAVE_AND_RESET' | 'EDIT_ROUTE'>('NONE');
+  const [editGateState, setEditGateState] = useState<
+    | null
+    | { type: 'SIGN_IN_REQUIRED'; title?: string }
+    | { type: 'UNAUTHORIZED'; title?: string }
+  >(null);
 
   // Live Play State (strictly in-memory for the active session — NEVER saved to Firestore)
   const [hasLiveSession, setHasLiveSession] = useState(false);
@@ -228,10 +235,35 @@ export default function App() {
     const cloudMode = pathMatch?.[1] ?? (queryMode === 'play' || queryMode === 'edit' ? queryMode : null);
     const cloudId = pathMatch?.[2] ?? queryId;
 
+    if (window.location.pathname.match(/^\/edit\/?$/)) {
+      if (!currentUser) {
+        setEditGateState({ type: 'SIGN_IN_REQUIRED' });
+        setViewMode('BUILDER');
+        return;
+      }
+      setEditGateState(null);
+      setViewMode('BUILDER');
+      setSavedModalOpen(true);
+      return;
+    }
+
     if (cloudMode && cloudId) {
       try {
         const loaded = await loadGameFromCloud(cloudId);
         if (loaded) {
+          if (cloudMode === 'edit') {
+            if (!currentUser) {
+              setEditGateState({ type: 'SIGN_IN_REQUIRED', title: loaded.title });
+              setViewMode('BUILDER');
+              return;
+            }
+            if (loaded.ownerId && loaded.ownerId !== currentUser.uid) {
+              setEditGateState({ type: 'UNAUTHORIZED', title: loaded.title });
+              setViewMode('BUILDER');
+              return;
+            }
+          }
+          setEditGateState(null);
           setGame(loaded);
           resetLiveBoardProgress(true);
           clearBuzzerRoomState();
@@ -239,13 +271,9 @@ export default function App() {
           if (cloudMode === 'play') {
             setHasLiveSession(true);
             setViewMode('PLAY');
-          } else if (!loaded.ownerId || (currentUser && currentUser.uid === loaded.ownerId)) {
+          } else {
             setHasLiveSession(false);
             setViewMode('BUILDER');
-          } else {
-            setHasLiveSession(true);
-            setViewMode('PLAY');
-            showToast('Opened in Play mode. Use Host Menu to duplicate and edit.');
           }
           return;
         }
@@ -253,9 +281,12 @@ export default function App() {
       } catch {
         showToast('Could not load game URL.');
       }
+      setEditGateState(null);
       setViewMode('BUILDER');
       return;
     }
+
+    setEditGateState(null);
 
     const hash = window.location.hash || '';
     if (hash.startsWith('#play=') || hash.startsWith('#edit=')) {
@@ -440,19 +471,31 @@ export default function App() {
       fresh.forEach((j) => processedJoinIdsRef.current.add(j.id));
 
       setTeams((prev) => {
+        const existingGlobalLower = new Set<string>();
+        let totalPlayers = 0;
+        for (const t of prev) {
+          for (const p of t.players) {
+            existingGlobalLower.add(p.trim().toLowerCase());
+            totalPlayers++;
+          }
+        }
+        if (totalPlayers >= BUZZER_CONSTRAINTS.MAX_PLAYERS) return prev;
+
         let changed = false;
         const next = prev.map((team) => {
           const toAdd = fresh
             .filter((j) => j.teamId === team.id && j.playerName.trim())
-            .map((j) => j.playerName.trim());
+            .map((j) => j.playerName.trim().slice(0, BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN));
           if (toAdd.length === 0) return team;
 
-          const existingLower = new Set(team.players.map((p) => p.trim().toLowerCase()));
           const uniqueNew: string[] = [];
           for (const name of toAdd) {
-            if (!existingLower.has(name.toLowerCase())) {
-              existingLower.add(name.toLowerCase());
+            if (totalPlayers >= BUZZER_CONSTRAINTS.MAX_PLAYERS) break;
+            const lower = name.toLowerCase();
+            if (!existingGlobalLower.has(lower) && BUZZER_CONSTRAINTS.PLAYER_NAME_REGEX.test(name)) {
+              existingGlobalLower.add(lower);
               uniqueNew.push(name);
+              totalPlayers++;
             }
           }
           if (uniqueNew.length === 0) return team;
@@ -804,6 +847,8 @@ export default function App() {
       await saveGameInternal(signedUser);
     } else if (nextAction === 'SAVE_AND_RESET') {
       await saveAndResetWithUser(signedUser);
+    } else if (nextAction === 'EDIT_ROUTE') {
+      await resolveRoute(signedUser);
     }
   };
 
@@ -934,26 +979,51 @@ export default function App() {
   };
 
   const handleAddPlayer = (teamId: string, playerName: string) => {
-    setTeams((prev) =>
-      prev.map((team) =>
+    const trimmed = playerName.trim();
+    if (
+      !trimmed ||
+      trimmed.length > BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN ||
+      !BUZZER_CONSTRAINTS.PLAYER_NAME_REGEX.test(trimmed)
+    ) {
+      return;
+    }
+    setTeams((prev) => {
+      const totalPlayers = prev.reduce((sum, t) => sum + t.players.length, 0);
+      if (totalPlayers >= BUZZER_CONSTRAINTS.MAX_PLAYERS) return prev;
+      const lower = trimmed.toLowerCase();
+      const existsAnywhere = prev.some((t) =>
+        t.players.some((p) => p.trim().toLowerCase() === lower)
+      );
+      if (existsAnywhere) return prev;
+      return prev.map((team) =>
         team.id === teamId
-          ? { ...team, players: [...team.players, playerName] }
+          ? { ...team, players: [...team.players, trimmed] }
           : team
-      )
-    );
+      );
+    });
   };
 
   const handleRenamePlayer = (teamId: string, playerIdx: number, name: string) => {
-    setTeams((prev) =>
-      prev.map((team) =>
+    if (name.length > BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN) return;
+    setTeams((prev) => {
+      const trimmedLower = name.trim().toLowerCase();
+      if (trimmedLower) {
+        const duplicate = prev.some((t) =>
+          t.players.some(
+            (p, i) => !(t.id === teamId && i === playerIdx) && p.trim().toLowerCase() === trimmedLower
+          )
+        );
+        if (duplicate) return prev;
+      }
+      return prev.map((team) =>
         team.id === teamId
           ? {
               ...team,
               players: team.players.map((p, i) => (i === playerIdx ? name : p)),
             }
           : team
-      )
-    );
+      );
+    });
   };
 
   const handleRemovePlayer = (teamId: string, playerIdx: number) => {
@@ -1106,6 +1176,78 @@ export default function App() {
           </div>
         ) : viewMode === 'BUZZER' ? (
           <BuzzerView roomId={buzzerRoomId} />
+        ) : editGateState ? (
+          <main className="min-h-screen flex items-center justify-center p-6">
+            <div className="w-full max-w-md bg-stage-850 border border-stage-600 rounded-2xl p-7 shadow-2xl text-center space-y-5 animate-clue-pop">
+              <div className="w-14 h-14 mx-auto rounded-full bg-stage-900 border border-gold-400/60 flex items-center justify-center">
+                <Lock className="w-7 h-7 text-gold-400" />
+              </div>
+              <div className="space-y-2">
+                <h1 className="font-display-board text-4xl font-black uppercase text-gold-400 tracking-wide">
+                  {editGateState.type === 'SIGN_IN_REQUIRED'
+                    ? 'Sign In to Edit'
+                    : 'Access Restricted'}
+                </h1>
+                <p className="text-sm text-slate-300 leading-relaxed">
+                  {editGateState.type === 'SIGN_IN_REQUIRED'
+                    ? editGateState.title
+                      ? `Sign in as the creator of "${editGateState.title}" to edit this game.`
+                      : 'Sign in to access and edit your saved Jeopardy games.'
+                    : 'Only the signed-in owner of this game can edit it.'}
+                </p>
+              </div>
+              <div className="flex flex-col gap-2.5 pt-1">
+                {editGateState.type === 'SIGN_IN_REQUIRED' ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPendingAfterAuth('EDIT_ROUTE');
+                      setAuthModalOpen(true);
+                    }}
+                    className="w-full px-5 py-3 rounded-xl bg-gold-500 text-stage-950 font-bold text-sm hover:bg-gold-400 transition-colors cursor-pointer"
+                  >
+                    Sign in
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditGateState(null);
+                        window.history.replaceState(null, '', '/');
+                        setViewMode('BUILDER');
+                        setSavedModalOpen(true);
+                      }}
+                      className="w-full px-5 py-3 rounded-xl bg-gold-500 text-stage-950 font-bold text-sm hover:bg-gold-400 transition-colors cursor-pointer"
+                    >
+                      Open My Saved Games
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingAfterAuth('EDIT_ROUTE');
+                        setAuthModalOpen(true);
+                      }}
+                      className="w-full px-5 py-2.5 rounded-xl bg-stage-800 border border-stage-600 text-white font-semibold text-sm hover:bg-stage-700 transition-colors cursor-pointer"
+                    >
+                      Switch Account
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditGateState(null);
+                    window.history.replaceState(null, '', '/');
+                    setViewMode('BUILDER');
+                  }}
+                  className="text-xs font-semibold text-slate-400 hover:text-white pt-1 cursor-pointer"
+                >
+                  Return to Home
+                </button>
+              </div>
+            </div>
+          </main>
         ) : viewMode === 'BUILDER' ? (
           <BuilderView
             game={game}
@@ -1144,7 +1286,6 @@ export default function App() {
             soundEnabled={soundEnabled}
             buzzerUrl={buzzerUrl}
             activeBuzzes={activeBuzzes}
-            onToggleSound={() => setSoundEnabled((prev) => !prev)}
             onOpenHostMenu={() => setHostMenuOpen(true)}
             onOpenTeamManager={() => setTeamManagerOpen(true)}
             onOpenFinalJeopardy={() => setFjOpen(true)}
@@ -1231,6 +1372,8 @@ export default function App() {
         <HostMenuModal
           open={hostMenuOpen}
           canEditDirect={canEditDirect}
+          soundEnabled={soundEnabled}
+          onToggleSound={() => setSoundEnabled((prev) => !prev)}
           onClose={() => setHostMenuOpen(false)}
           onEditGame={() => {
             setHostMenuOpen(false);

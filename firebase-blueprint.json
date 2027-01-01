@@ -144,9 +144,10 @@
         },
         "playerName": {
           "type": "string",
-          "description": "Player display name typed on the mobile device.",
+          "description": "Player display name typed on the mobile device (up to 20 chars).",
           "minLength": 1,
-          "maxLength": 50
+          "maxLength": 20,
+          "pattern": "^[a-zA-Z0-9 '\\-.]+$"
         },
         "createdAt": {
           "type": "string",
@@ -158,6 +159,48 @@
         "teamId",
         "playerName",
         "createdAt"
+      ]
+    },
+    "PlayerClaim": {
+      "title": "PlayerClaim",
+      "description": "Tracks which device currently holds a player slot so two guests cannot select the same player simultaneously.",
+      "type": "object",
+      "properties": {
+        "active": {
+          "type": "boolean",
+          "description": "Whether this player slot is currently claimed by a device."
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "Anonymous device token holding this claim.",
+          "minLength": 6,
+          "maxLength": 64
+        },
+        "playerName": {
+          "type": "string",
+          "description": "Display name of the claimed player.",
+          "minLength": 1,
+          "maxLength": 20,
+          "pattern": "^[a-zA-Z0-9 '\\-.]+$"
+        },
+        "teamId": {
+          "type": "string",
+          "description": "Team ID the player belongs to.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the claim was created or updated."
+        }
+      },
+      "required": [
+        "active",
+        "sessionId",
+        "playerName",
+        "teamId",
+        "updatedAt"
       ]
     },
     "BuzzEntry": {
@@ -179,7 +222,8 @@
           "type": "string",
           "description": "Display name of the player who buzzed.",
           "minLength": 1,
-          "maxLength": 50
+          "maxLength": 20,
+          "pattern": "^[a-zA-Z0-9 '\\-.]+$"
         },
         "teamId": {
           "type": "string",
@@ -239,6 +283,12 @@
         "$ref": "#/entities/RoomPlayer"
       },
       "description": "Append-only guest player joins synced back to the host's live team roster."
+    },
+    "/rooms/{roomId}/claims/{playerKey}": {
+      "schema": {
+        "$ref": "#/entities/PlayerClaim"
+      },
+      "description": "Per-player device claim locks preventing two guests from selecting the same player in /buzzer/."
     },
     "/rooms/{roomId}/buzzes/{buzzId}": {
       "schema": {

@@ -32,6 +32,13 @@ service cloud.firestore {
       return id is string && id.size() >= 6 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidPlayerName(name) {
+      return name is string
+        && name.size() >= 1
+        && name.size() <= 20
+        && name.matches("^[a-zA-Z0-9 '\\-.]+$");
+    }
+
     function isValidClue(clue) {
       return clue is map
         && clue.keys().hasAll(['q', 'a', 'pts', 'dd'])
@@ -81,7 +88,7 @@ service cloud.firestore {
         && team.id is string && team.id.size() >= 1 && team.id.size() <= 80
         && team.name is string && team.name.size() >= 1 && team.name.size() <= 60
         && team.emoji is string && team.emoji.size() >= 1 && team.emoji.size() <= 16
-        && team.players is list && team.players.size() <= 30;
+        && team.players is list && team.players.size() <= 50;
     }
 
     function isValidBuzzerRoom(data) {
@@ -116,8 +123,18 @@ service cloud.firestore {
       return data.keys().hasAll(['teamId', 'playerName', 'createdAt'])
         && data.keys().hasOnly(['teamId', 'playerName', 'createdAt'])
         && data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 80
-        && data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 50
+        && isValidPlayerName(data.playerName)
         && data.createdAt is timestamp;
+    }
+
+    function isValidPlayerClaim(data) {
+      return data.keys().hasAll(['active', 'sessionId', 'playerName', 'teamId', 'updatedAt'])
+        && data.keys().hasOnly(['active', 'sessionId', 'playerName', 'teamId', 'updatedAt'])
+        && data.active is bool
+        && data.sessionId is string && data.sessionId.size() >= 6 && data.sessionId.size() <= 64
+        && isValidPlayerName(data.playerName)
+        && data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 80
+        && data.updatedAt is timestamp;
     }
 
     function isValidBuzzEntry(data) {
@@ -131,7 +148,7 @@ service cloud.firestore {
         ])
         && data.tileEpoch is number && data.tileEpoch >= 0 && data.tileEpoch <= 1000000
         && data.playerKey is string && data.playerKey.size() >= 1 && data.playerKey.size() <= 128
-        && data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 50
+        && isValidPlayerName(data.playerName)
         && data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 80
         && data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 60
         && data.teamEmoji is string && data.teamEmoji.size() >= 1 && data.teamEmoji.size() <= 16
@@ -215,6 +232,34 @@ service cloud.firestore {
           && incoming().createdAt == request.time;
 
         allow update, delete: if false;
+      }
+
+      match /claims/{playerKey} {
+        // Guests read claim docs to see which player slots are already taken.
+        allow get, list: if isValidRoomId(roomId)
+          && exists(/databases/$(database)/documents/rooms/$(roomId));
+
+        // Claim an unclaimed player slot atomically.
+        allow create: if isValidRoomId(roomId)
+          && isValidId(playerKey)
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && isValidPlayerClaim(incoming())
+          && incoming().active == true
+          && incoming().updatedAt == request.time;
+
+        // Only allow releasing your own active claim, or claiming a currently inactive slot.
+        allow update: if isValidRoomId(roomId)
+          && isValidId(playerKey)
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && isValidPlayerClaim(incoming())
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'sessionId', 'playerName', 'teamId', 'updatedAt'])
+          && (
+            (existing().active == false && incoming().active == true)
+            || (existing().active == true && incoming().sessionId == existing().sessionId)
+          );
+
+        allow delete: if false;
       }
 
       match /buzzes/{buzzId} {
