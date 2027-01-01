@@ -4,6 +4,7 @@ import {
   getDoc,
   limit,
   onSnapshot,
+  orderBy,
   query,
   runTransaction,
   serverTimestamp,
@@ -19,7 +20,9 @@ import {
   type BuzzerRoomState,
   type BuzzerRoomTeam,
   type PlayerClaim,
+  type ReactionType,
   type RoomPlayerJoin,
+  type RoomReaction,
   type Team,
 } from '../types/game';
 import { db, handleFirestoreError, OperationType } from './firebase';
@@ -94,6 +97,14 @@ export function getOrCreateSessionRoomId(scopeKey: string): string {
     return created;
   } catch {
     return generateRoomId(10);
+  }
+}
+
+export function clearSessionRoomId(scopeKey: string): void {
+  try {
+    window.sessionStorage.removeItem(`${ROOM_SESSION_PREFIX}${scopeKey}`);
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -493,4 +504,78 @@ export async function submitBuzz(roomId: string, input: SubmitBuzzInput): Promis
     }
     handleFirestoreError(error, OperationType.CREATE, path);
   }
+}
+
+export interface SendReactionInput {
+  type: ReactionType;
+  emoji: string;
+  playerKey: string;
+  playerName: string;
+}
+
+export async function sendReaction(roomId: string, input: SendReactionInput): Promise<void> {
+  const reactionId = `${Date.now().toString(36)}_${generateRoomId(6)}`;
+  const path = `rooms/${roomId}/reactions/${reactionId}`;
+  const safeName = sanitizePlayerName(input.playerName) || 'Player';
+  try {
+    await setDoc(doc(db, 'rooms', roomId, 'reactions', reactionId), {
+      type: input.type,
+      emoji: input.emoji,
+      playerKey: input.playerKey.slice(0, GAME_CONSTRAINTS.MAX_ID_LEN),
+      playerName: safeName,
+      clientMs: Date.now(),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    console.warn('Could not send reaction:', path, error);
+  }
+}
+
+export function subscribeRoomReactions(
+  roomId: string,
+  onReaction: (reaction: RoomReaction) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const path = `rooms/${roomId}/reactions`;
+  const q = query(
+    collection(db, 'rooms', roomId, 'reactions'),
+    orderBy('createdAt', 'desc'),
+    limit(25)
+  );
+  let initialized = false;
+  const seenIds = new Set<string>();
+
+  return onSnapshot(
+    q,
+    (snap) => {
+      if (!initialized) {
+        snap.docs.forEach((d) => seenIds.add(d.id));
+        initialized = true;
+        return;
+      }
+
+      for (const change of snap.docChanges()) {
+        if (change.type !== 'added') continue;
+        if (seenIds.has(change.doc.id)) continue;
+        seenIds.add(change.doc.id);
+        const d = change.doc.data();
+        const type = d.type as ReactionType;
+        if (!['thumbs_up', 'heart', 'laugh', 'cry'].includes(type)) continue;
+        onReaction({
+          id: change.doc.id,
+          type,
+          emoji: typeof d.emoji === 'string' ? d.emoji : '👍',
+          playerKey: typeof d.playerKey === 'string' ? d.playerKey : '',
+          playerName: typeof d.playerName === 'string' ? d.playerName : 'Player',
+          clientMs: typeof d.clientMs === 'number' ? d.clientMs : Date.now(),
+          leftPercent: 10 + Math.random() * 80,
+          driftPx: Math.round((Math.random() - 0.5) * 90),
+        });
+      }
+    },
+    (error) => {
+      console.warn('Room reactions listener error:', path, error);
+      onError?.(error);
+    }
+  );
 }

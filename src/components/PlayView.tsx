@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
 import {
   Check,
   Maximize2,
@@ -19,6 +19,7 @@ import {
   ANIMAL_EMOJIS,
   type BuzzEntry,
   type JeopardyGame,
+  type RoomReaction,
   type Team,
   type TileAwardMap,
 } from '../types/game';
@@ -33,6 +34,7 @@ interface ActiveClueState {
   wager: number;
   awaitingWager: boolean;
   revealed: boolean;
+  reopened: boolean;
 }
 
 export interface ActiveClueSyncInfo {
@@ -54,6 +56,8 @@ interface PlayViewProps {
   soundEnabled: boolean;
   buzzerUrl: string;
   activeBuzzes: BuzzEntry[];
+  reactions: RoomReaction[];
+  isModalOpen: boolean;
   onOpenHostMenu: () => void;
   onOpenTeamManager: () => void;
   onOpenFinalJeopardy: () => void;
@@ -84,6 +88,8 @@ export function PlayView({
   soundEnabled,
   buzzerUrl,
   activeBuzzes,
+  reactions,
+  isModalOpen,
   onOpenHostMenu,
   onOpenTeamManager,
   onOpenFinalJeopardy,
@@ -113,6 +119,8 @@ export function PlayView({
   const [editingTeamScoreId, setEditingTeamScoreId] = useState<string | null>(null);
   const [manualScoreDraft, setManualScoreDraft] = useState('');
   const [quickEmojiTeamId, setQuickEmojiTeamId] = useState<string | null>(null);
+  const [focusedTile, setFocusedTile] = useState<{ col: number; row: number } | null>(null);
+  const [tileWagers, setTileWagers] = useState<Record<string, number>>({});
 
   // Split points state for active tile
   const [splitMode, setSplitMode] = useState(false);
@@ -210,38 +218,81 @@ export function PlayView({
   const openClue = (col: number, row: number) => {
     const clue = game.categories[col]?.clues[row];
     if (!clue) return;
+    const key = `${col}-${row}`;
+    const alreadyPlayed = usedTiles.has(key);
+    const savedWager = tileWagers[key];
+    const effectiveWager = alreadyPlayed && savedWager !== undefined ? savedWager : clue.pts;
+    const shouldAwaitWager = clue.dd && !alreadyPlayed;
+
     setSecondsLeft(30);
     setTimerRunning(false);
     setSplitMode(false);
     setSplitSelectedIds([]);
-    setWagerDraft(String(clue.pts));
+    setWagerDraft(String(effectiveWager));
     setActiveClue({
       col,
       row,
       pts: clue.pts,
       dd: clue.dd,
-      wager: clue.pts,
-      awaitingWager: clue.dd,
+      wager: effectiveWager,
+      awaitingWager: shouldAwaitWager,
       revealed: false,
+      reopened: alreadyPlayed,
     });
     onActiveClueSync({
-      tileKey: `${col}-${row}`,
+      tileKey: key,
       category: game.categories[col]?.title || `Category ${col + 1}`,
       question: clue.q || '',
-      points: clue.pts,
+      points: effectiveWager,
       isDailyDouble: clue.dd,
-      awaitingWager: clue.dd,
+      awaitingWager: shouldAwaitWager,
       answerRevealed: false,
       isNewTile: true,
     });
-    playSound(clue.dd ? 'dd' : 'select', soundEnabled);
+    playSound(shouldAwaitWager ? 'dd' : 'select', soundEnabled);
   };
+
+  // Clear saved Daily Double wagers when board resets completely
+  useEffect(() => {
+    if (usedTiles.size === 0 && Object.keys(tileWagers).length > 0) {
+      setTileWagers({});
+    }
+  }, [usedTiles.size, tileWagers]);
+
+  // Arrow key + Enter navigation for Host keyboard control on the game board
+  useEffect(() => {
+    if (activeClue || isModalOpen || quickEmojiTeamId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName ?? '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        setFocusedTile((prev) => {
+          if (!prev) return { col: 0, row: 0 };
+          let { col, row } = prev;
+          if (e.key === 'ArrowUp') row = Math.max(0, row - 1);
+          if (e.key === 'ArrowDown') row = Math.min(rows - 1, row + 1);
+          if (e.key === 'ArrowLeft') col = Math.max(0, col - 1);
+          if (e.key === 'ArrowRight') col = Math.min(cols - 1, col + 1);
+          return { col, row };
+        });
+      } else if (e.key === 'Enter' && focusedTile) {
+        e.preventDefault();
+        openClue(focusedTile.col, focusedTile.row);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  });
 
   const confirmWager = () => {
     const parsed = Math.max(0, Math.round(Number(wagerDraft) || 0));
-    setActiveClue((curr) =>
-      curr ? { ...curr, wager: parsed, awaitingWager: false } : null
-    );
+    setActiveClue((curr) => {
+      if (!curr) return null;
+      setTileWagers((prev) => ({ ...prev, [`${curr.col}-${curr.row}`]: parsed }));
+      return { ...curr, wager: parsed, awaitingWager: false };
+    });
   };
 
   const handleCloseClue = () => {
@@ -404,10 +455,14 @@ export function PlayView({
               const clue = cat.clues[rowIdx];
               const key = `${colIdx}-${rowIdx}`;
               const isUsed = usedTiles.has(key);
-              const winnersForTile = Object.entries(tileAwards[key] ?? {})
-                .filter(([, val]) => val > 0)
-                .map(([teamId]) => teams.find((t) => t.id === teamId))
-                .filter((t): t is Team => Boolean(t));
+              const isFocused = focusedTile?.col === colIdx && focusedTile?.row === rowIdx;
+              const scoredTeamsForTile = Object.entries(tileAwards[key] ?? {})
+                .filter(([, val]) => val !== 0)
+                .map(([teamId, val]) => {
+                  const t = teams.find((item) => item.id === teamId);
+                  return t ? { team: t, val } : null;
+                })
+                .filter((x): x is { team: Team; val: number } => Boolean(x));
 
               return (
                 <button
@@ -418,28 +473,42 @@ export function PlayView({
                       if (isUsed) onToggleTileRestore(key);
                       return;
                     }
-                    if (!isUsed) openClue(colIdx, rowIdx);
+                    setFocusedTile({ col: colIdx, row: rowIdx });
+                    openClue(colIdx, rowIdx);
                   }}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     onToggleTileRestore(key);
                   }}
-                  title={isUsed ? 'Right-click or Shift+Click to restore tile' : `${cat.title} for ${clue.pts}`}
-                  className={`rounded-lg flex items-center justify-center transition-transform duration-150 select-none ${
+                  title={
                     isUsed
-                      ? 'bg-board-used border border-stage-800/80 cursor-default'
-                      : 'board-tile-surface border border-blue-500/50 hover:border-gold-400 hover:scale-[1.012] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold-400'
+                      ? 'Click to view again & edit scores · Right-click or Shift+Click to restore'
+                      : `${cat.title} for ${clue.pts}`
+                  }
+                  className={`relative rounded-lg flex flex-col items-center justify-center gap-0.5 transition-all duration-150 select-none cursor-pointer focus-visible:outline-none ${
+                    isUsed
+                      ? 'bg-stage-900/75 border border-stage-700/70 hover:border-slate-500/80 hover:bg-stage-850/90'
+                      : 'board-tile-surface border border-blue-500/50 hover:border-gold-400 hover:scale-[1.012]'
+                  } ${
+                    isFocused
+                      ? 'ring-4 ring-gold-400 ring-offset-2 ring-offset-stage-950 scale-[1.02] z-10'
+                      : ''
                   }`}
                 >
-                  {!isUsed ? (
-                    <span className="font-display-board text-3xl sm:text-5xl lg:text-6xl font-black text-gold-400 tabular-nums tile-text-shadow">
-                      {clue.pts}
+                  <span
+                    className={`font-display-board text-3xl sm:text-5xl lg:text-6xl font-black tabular-nums leading-none ${
+                      isUsed
+                        ? 'text-slate-500/65'
+                        : 'text-gold-400 tile-text-shadow'
+                    }`}
+                  >
+                    {clue.pts}
+                  </span>
+                  {isUsed && scoredTeamsForTile.length > 0 && (
+                    <span className="text-sm sm:text-base opacity-65 leading-none mt-0.5" aria-hidden="true">
+                      {scoredTeamsForTile.map((s) => s.team.emoji).join(' ')}
                     </span>
-                  ) : winnersForTile.length > 0 ? (
-                    <span className="text-lg opacity-45" aria-hidden="true">
-                      {winnersForTile.map((t) => t.emoji).join(' ')}
-                    </span>
-                  ) : null}
+                  )}
                 </button>
               );
             })
@@ -451,8 +520,15 @@ export function PlayView({
           <div className="absolute inset-3 sm:inset-4 z-20 board-clue-surface border-2 border-gold-400 rounded-xl shadow-2xl flex flex-col justify-between p-5 sm:p-7 animate-clue-pop">
             {/* Clue Header */}
             <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="text-sm sm:text-base font-bold text-gold-400 uppercase tracking-wider tabular-nums">
-                {currentCatTitle} · {activeClue.dd ? `Daily Double (Wager ${activeClue.wager})` : activeClue.pts}
+              <div className="flex flex-wrap items-center gap-2.5 text-sm sm:text-base font-bold text-gold-400 uppercase tracking-wider tabular-nums">
+                <span>
+                  {currentCatTitle} · {activeClue.dd ? `Daily Double (Wager ${activeClue.wager})` : activeClue.pts}
+                </span>
+                {activeClue.reopened && (
+                  <span className="text-[11px] font-semibold normal-case tracking-normal text-slate-200 bg-black/40 border border-white/20 px-2.5 py-0.5 rounded-md">
+                    Previously Played
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-2.5">
                 <div className="inline-flex items-center gap-2 text-sm font-mono font-bold tabular-nums text-white bg-black/35 px-3 py-1.5 rounded-lg border border-white/15">
@@ -606,10 +682,12 @@ export function PlayView({
             <div className="flex flex-col items-center gap-3">
               {!activeClue.awaitingWager && teams.length > 0 && (
                 <div className="w-full max-w-5xl flex flex-col items-center gap-2.5">
-                  {/* Awarded summary line for this tile */}
-                  {awardedEntries.length > 0 && (
-                    <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs font-semibold text-blue-100 bg-black/35 px-4 py-1.5 rounded-lg border border-white/15">
-                      <span>Awarded on this tile:</span>
+                  {/* Awarded summary / score history line for this tile */}
+                  {awardedEntries.length > 0 ? (
+                    <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs font-semibold text-blue-100 bg-black/45 px-4 py-1.5 rounded-lg border border-gold-400/35">
+                      <span className="text-gold-300">
+                        {activeClue.reopened ? 'Score history:' : 'Awarded on this tile:'}
+                      </span>
                       {awardedEntries.map(([teamId, delta]) => {
                         const t = teams.find((item) => item.id === teamId);
                         if (!t) return null;
@@ -640,7 +718,11 @@ export function PlayView({
                         Undo all
                       </button>
                     </div>
-                  )}
+                  ) : activeClue.reopened ? (
+                    <div className="text-xs font-medium text-slate-300/90 bg-black/30 px-3.5 py-1 rounded-lg border border-white/10">
+                      No points awarded on this tile yet
+                    </div>
+                  ) : null}
 
                   {splitMode ? (
                     <div className="w-full max-w-2xl bg-stage-950/90 border border-gold-400/70 rounded-xl p-3.5 space-y-3">
@@ -1021,6 +1103,30 @@ export function PlayView({
           </div>
         );
       })()}
+      {/* Live Floating Emoji Reactions Overlay */}
+      {reactions.length > 0 && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-40 overflow-hidden"
+        >
+          {reactions.map((rx) => (
+            <div
+              key={rx.id}
+              className="absolute bottom-20 -translate-x-1/2 flex flex-col items-center animate-reaction-float will-change-transform"
+              style={
+                {
+                  left: `${rx.leftPercent}%`,
+                  '--rx-drift': `${rx.driftPx}px`,
+                } as CSSProperties
+              }
+            >
+              <span className="text-5xl sm:text-6xl drop-shadow-[0_4px_12px_rgba(0,0,0,0.65)] select-none">
+                {rx.emoji}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
     </section>
   );
 }

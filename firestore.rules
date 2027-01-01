@@ -156,6 +156,22 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidRoomReaction(data) {
+      return data.keys().hasAll([
+          'type', 'emoji', 'playerKey', 'playerName', 'clientMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'type', 'emoji', 'playerKey', 'playerName', 'clientMs', 'createdAt'
+        ])
+        && data.type is string && data.type in ['thumbs_up', 'heart', 'laugh', 'cry']
+        && data.emoji is string && data.emoji.size() >= 1 && data.emoji.size() <= 16
+        && data.emoji in ['👍', '❤️', '😂', '😢']
+        && data.playerKey is string && data.playerKey.size() >= 1 && data.playerKey.size() <= 128
+        && isValidPlayerName(data.playerName)
+        && data.clientMs is number && data.clientMs >= 0 && data.clientMs <= 9999999999999
+        && data.createdAt is timestamp;
+    }
+
     match /games/{gameId} {
       // Single-document read allowed by exact valid ID so hosts can open /play/{gameId} on any screen without login.
       // Contains zero PII (only game board title, categories, clues, and owner UID).
@@ -277,6 +293,21 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/rooms/$(roomId)).data.activeTileEpoch == incoming().tileEpoch
           && get(/databases/$(database)/documents/rooms/$(roomId)).data.activeTileKey != ''
           && get(/databases/$(database)/documents/rooms/$(roomId)).data.awaitingWager == false;
+
+        allow update, delete: if false;
+      }
+
+      match /reactions/{reactionId} {
+        // Host reads live emoji reactions strictly scoped to a valid existing roomId.
+        allow get, list: if isValidRoomId(roomId)
+          && exists(/databases/$(database)/documents/rooms/$(roomId));
+
+        // Guests can send append-only allowlisted emoji reactions to an existing room.
+        allow create: if isValidRoomId(roomId)
+          && isValidId(reactionId)
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && isValidRoomReaction(incoming())
+          && incoming().createdAt == request.time;
 
         allow update, delete: if false;
       }

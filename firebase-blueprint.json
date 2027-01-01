@@ -263,6 +263,55 @@
         "buzzedAtMs",
         "createdAt"
       ]
+    },
+    "RoomReaction": {
+      "title": "RoomReaction",
+      "description": "Ephemeral live emoji reaction sent by a mobile player from /buzzer/{roomId} to float briefly on the host /play screen.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "description": "Semantic reaction identifier.",
+          "enum": ["thumbs_up", "heart", "laugh", "cry"]
+        },
+        "emoji": {
+          "type": "string",
+          "description": "Emoji character displayed on the host screen.",
+          "enum": ["👍", "❤️", "😂", "😢"],
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "playerKey": {
+          "type": "string",
+          "description": "Stable identifier of the player sending the reaction.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "playerName": {
+          "type": "string",
+          "description": "Display name of the player sending the reaction.",
+          "minLength": 1,
+          "maxLength": 20,
+          "pattern": "^[a-zA-Z0-9 '\\-.]+$"
+        },
+        "clientMs": {
+          "type": "number",
+          "description": "Client timestamp in milliseconds when the reaction was tapped."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Authoritative server timestamp when the reaction was created."
+        }
+      },
+      "required": [
+        "type",
+        "emoji",
+        "playerKey",
+        "playerName",
+        "clientMs",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -295,6 +344,12 @@
         "$ref": "#/entities/BuzzEntry"
       },
       "description": "Immutable live buzzer presses per tileEpoch, synced in real time to the host screen."
+    },
+    "/rooms/{roomId}/reactions/{reactionId}": {
+      "schema": {
+        "$ref": "#/entities/RoomReaction"
+      },
+      "description": "Append-only live emoji reactions tapped by mobile players and floated briefly on the host /play screen."
     }
   }
 }

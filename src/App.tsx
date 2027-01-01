@@ -12,6 +12,7 @@ import {
   type FinalJeopardyAwardMap,
   type JeopardyGame,
   type LocalHistoryEntry,
+  type RoomReaction,
   type Team,
   type TileAwardMap,
 } from './types/game';
@@ -41,9 +42,12 @@ import {
 } from './lib/gameStorage';
 import {
   buildBuzzerUrl,
+  clearSessionRoomId,
   fetchExistingRoomState,
   generateRoomId,
+  getOrCreateSessionRoomId,
   subscribeRoomPlayers,
+  subscribeRoomReactions,
   subscribeTileBuzzes,
   syncHostBuzzerRoom,
 } from './lib/buzzerService';
@@ -136,24 +140,35 @@ export default function App() {
   // Live Buzzer State
   const [buzzerRoomId, setBuzzerRoomId] = useState<string>('');
   const [buzzerRoomReady, setBuzzerRoomReady] = useState(false);
+  const [buzzerRoomSynced, setBuzzerRoomSynced] = useState(false);
   const [buzzerQrOpen, setBuzzerQrOpen] = useState(false);
   const [activeClueInfo, setActiveClueInfo] = useState<Omit<ActiveClueSyncInfo, 'isNewTile'> | null>(null);
   const [activeTileEpoch, setActiveTileEpoch] = useState(0);
   const [activeBuzzes, setActiveBuzzes] = useState<BuzzEntry[]>([]);
+  const [floatingReactions, setFloatingReactions] = useState<RoomReaction[]>([]);
   const processedJoinIdsRef = useRef<Set<string>>(new Set());
   const lastRoomSyncSignatureRef = useRef<string>('');
   const lastEpochTileKeyRef = useRef<string>('');
   const firstBuzzChimeEpochRef = useRef<number>(-1);
   const roomHostIdRef = useRef<string | null>(null);
   const roomForGameKeyRef = useRef<string | null>(null);
+  const localRoomScopeRef = useRef<string>('local_default');
+  const reactionTimeoutsRef = useRef<number[]>([]);
 
-  const clearBuzzerRoomState = useCallback(() => {
+  const clearBuzzerRoomState = useCallback((clearLocalScope = false) => {
+    if (clearLocalScope) {
+      clearSessionRoomId(localRoomScopeRef.current);
+    }
     setBuzzerRoomId('');
     setBuzzerRoomReady(false);
+    setBuzzerRoomSynced(false);
     setBuzzerQrOpen(false);
     setActiveClueInfo(null);
     setActiveTileEpoch(0);
     setActiveBuzzes([]);
+    setFloatingReactions([]);
+    reactionTimeoutsRef.current.forEach((id) => window.clearTimeout(id));
+    reactionTimeoutsRef.current = [];
     processedJoinIdsRef.current.clear();
     lastRoomSyncSignatureRef.current = '';
     lastEpochTileKeyRef.current = '';
@@ -328,7 +343,7 @@ export default function App() {
         const decoded = await decodeGameFromToken(token);
         setGame(decoded);
         resetLiveBoardProgress(true);
-        clearBuzzerRoomState();
+        clearBuzzerRoomState(true);
         setResultsOpen(false);
         setHasLiveSession(isPlay);
         setViewMode(isPlay ? 'PLAY' : 'BUILDER');
@@ -425,25 +440,29 @@ export default function App() {
 
     let cancelled = false;
     (async () => {
-      const candidateId = game.id || generateRoomId(10);
+      const hashScope =
+        window.location.hash && window.location.hash.length > 6
+          ? `hash_${window.location.hash.slice(-16).replace(/[^a-zA-Z0-9_-]/g, '')}`
+          : 'local_draft';
+      localRoomScopeRef.current = hashScope;
+
+      const candidateId = game.id || getOrCreateSessionRoomId(hashScope);
       let finalRoomId = candidateId;
       let startEpoch = 0;
       let hostId = user?.uid ?? '';
 
-      if (game.id) {
-        const existing = await fetchExistingRoomState(candidateId);
-        if (cancelled) return;
-        if (existing) {
-          if (existing.hostId && existing.hostId !== (user?.uid ?? '')) {
-            // Different host/signed-out projector replaying this shared game URL:
-            // use a unique session code so we never hit a permission conflict.
-            finalRoomId = `${game.id}-${generateRoomId(6)}`;
-            startEpoch = 0;
-            hostId = user?.uid ?? '';
-          } else {
-            hostId = existing.hostId;
-            startEpoch = existing.activeTileEpoch + 1;
-          }
+      const existing = await fetchExistingRoomState(candidateId);
+      if (cancelled) return;
+      if (existing) {
+        if (existing.hostId && existing.hostId !== (user?.uid ?? '')) {
+          // Different host/signed-out projector replaying this shared game URL:
+          // use a unique session code so we never hit a permission conflict.
+          finalRoomId = `${candidateId}-${generateRoomId(6)}`;
+          startEpoch = 0;
+          hostId = user?.uid ?? '';
+        } else {
+          hostId = existing.hostId;
+          startEpoch = existing.activeTileEpoch + 1;
         }
       }
 
@@ -452,6 +471,7 @@ export default function App() {
       roomForGameKeyRef.current = currentGameKey;
       lastRoomSyncSignatureRef.current = '';
       firstBuzzChimeEpochRef.current = startEpoch - 1;
+      setBuzzerRoomSynced(false);
       setActiveTileEpoch(startEpoch);
       setBuzzerRoomId(finalRoomId);
       setBuzzerRoomReady(true);
@@ -488,15 +508,30 @@ export default function App() {
     if (sig === lastRoomSyncSignatureRef.current) return;
     lastRoomSyncSignatureRef.current = sig;
 
-    syncHostBuzzerRoom(buzzerRoomId, payload).catch(() => {
-      // Clear signature so a future update retries cleanly
-      lastRoomSyncSignatureRef.current = '';
-    });
+    let retryTimer: number | null = null;
+    syncHostBuzzerRoom(buzzerRoomId, payload)
+      .then(() => {
+        setBuzzerRoomSynced(true);
+      })
+      .catch(() => {
+        // Clear signature and retry shortly so transient network glitches never break QR buzzers
+        lastRoomSyncSignatureRef.current = '';
+        retryTimer = window.setTimeout(() => {
+          syncHostBuzzerRoom(buzzerRoomId, payload)
+            .then(() => setBuzzerRoomSynced(true))
+            .catch(() => {});
+        }, 1500);
+      });
+
+    return () => {
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
   }, [authReady, viewMode, buzzerRoomId, buzzerRoomReady, game.title, activeClueInfo, activeTileEpoch, teams, user?.uid]);
 
   // Listen for new players joining via mobile /buzzer/:roomId and merge them into live Teams
+  // Only attach AFTER the room document is confirmed created so Firestore rules never reject early
   useEffect(() => {
-    if (viewMode !== 'PLAY' || !buzzerRoomId) return;
+    if (viewMode !== 'PLAY' || !buzzerRoomId || !buzzerRoomSynced) return;
     const unsub = subscribeRoomPlayers(buzzerRoomId, (joins) => {
       const fresh = joins.filter((j) => !processedJoinIdsRef.current.has(j.id));
       if (fresh.length === 0) return;
@@ -538,11 +573,30 @@ export default function App() {
       });
     });
     return unsub;
-  }, [viewMode, buzzerRoomId]);
+  }, [viewMode, buzzerRoomId, buzzerRoomSynced]);
+
+  // Listen for live emoji reactions from mobile players
+  useEffect(() => {
+    if (viewMode !== 'PLAY' || !buzzerRoomId || !buzzerRoomSynced) return;
+    const unsub = subscribeRoomReactions(buzzerRoomId, (reaction) => {
+      setFloatingReactions((prev) => [...prev.slice(-29), reaction]);
+      const tId = window.setTimeout(() => {
+        setFloatingReactions((prev) => prev.filter((item) => item.id !== reaction.id));
+      }, 3100);
+      reactionTimeoutsRef.current.push(tId);
+    });
+    return unsub;
+  }, [viewMode, buzzerRoomId, buzzerRoomSynced]);
 
   // Listen for buzzes on the active clue epoch
   useEffect(() => {
-    if (viewMode !== 'PLAY' || !buzzerRoomId || !activeClueInfo?.tileKey || activeClueInfo.awaitingWager) {
+    if (
+      viewMode !== 'PLAY' ||
+      !buzzerRoomId ||
+      !buzzerRoomSynced ||
+      !activeClueInfo?.tileKey ||
+      activeClueInfo.awaitingWager
+    ) {
       setActiveBuzzes([]);
       return;
     }
@@ -554,7 +608,7 @@ export default function App() {
       }
     });
     return unsub;
-  }, [viewMode, buzzerRoomId, activeClueInfo?.tileKey, activeClueInfo?.awaitingWager, activeTileEpoch, soundEnabled]);
+  }, [viewMode, buzzerRoomId, buzzerRoomSynced, activeClueInfo?.tileKey, activeClueInfo?.awaitingWager, activeTileEpoch, soundEnabled]);
 
   const handleActiveClueSync = useCallback((info: ActiveClueSyncInfo | null) => {
     if (!info) {
@@ -726,7 +780,7 @@ export default function App() {
     setHasLiveSession(false);
     setResultsOpen(false);
     setConfirmNewBlankOpen(false);
-    clearBuzzerRoomState();
+    clearBuzzerRoomState(true);
     setViewMode('BUILDER');
     window.history.replaceState(null, '', '/');
     showToast(toastText);
@@ -781,7 +835,7 @@ export default function App() {
   const handleLoadSample = () => {
     setGame(createWeatherSample());
     resetLiveBoardProgress(true);
-    clearBuzzerRoomState();
+    clearBuzzerRoomState(true);
     setHasLiveSession(false);
     setResultsOpen(false);
     window.history.replaceState(null, '', '/');
@@ -797,7 +851,7 @@ export default function App() {
         const normalized = normalizeGame(parsed);
         setGame({ ...normalized, id: null, ownerId: null });
         resetLiveBoardProgress(true);
-        clearBuzzerRoomState();
+        clearBuzzerRoomState(true);
         setHasLiveSession(false);
         setSavedModalOpen(false);
         setViewMode('BUILDER');
@@ -893,6 +947,8 @@ export default function App() {
 
   const handleSignOut = async () => {
     await signOutUser();
+    // Reset cached buzzer hostId so subsequent guest/signed-out games never inherit a stale UID
+    clearBuzzerRoomState(true);
     showToast('Signed out.');
   };
 
@@ -1321,6 +1377,18 @@ export default function App() {
             soundEnabled={soundEnabled}
             buzzerUrl={buzzerUrl}
             activeBuzzes={activeBuzzes}
+            reactions={floatingReactions}
+            isModalOpen={
+              hostMenuOpen ||
+              teamManagerOpen ||
+              fjOpen ||
+              resultsOpen ||
+              buzzerQrOpen ||
+              authModalOpen ||
+              confirmNewBlankOpen ||
+              savedModalOpen ||
+              shareOpen
+            }
             onOpenHostMenu={() => setHostMenuOpen(true)}
             onOpenTeamManager={() => setTeamManagerOpen(true)}
             onOpenFinalJeopardy={() => setFjOpen(true)}
@@ -1418,7 +1486,7 @@ export default function App() {
           onDuplicateGame={() => {
             setHostMenuOpen(false);
             setGame((prev) => ({ ...prev, id: null, ownerId: null }));
-            clearBuzzerRoomState();
+            clearBuzzerRoomState(true);
             setHasLiveSession(true);
             window.history.replaceState(null, '', '/');
             setViewMode('BUILDER');

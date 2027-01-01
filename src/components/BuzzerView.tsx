@@ -2,9 +2,11 @@ import { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, Check, Lock, Plus, UserPlus, Zap } from 'lucide-react';
 import {
   BUZZER_CONSTRAINTS,
+  REACTION_OPTIONS,
   type BuzzEntry,
   type BuzzerRoomState,
   type PlayerClaim,
+  type ReactionType,
   type RoomPlayerJoin,
 } from '../types/game';
 import {
@@ -14,6 +16,7 @@ import {
   isValidRoomId,
   joinRoomAsNewPlayer,
   releasePlayerSlot,
+  sendReaction,
   submitBuzz,
   subscribeBuzzerRoom,
   subscribeRoomClaims,
@@ -100,7 +103,60 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
   const [rippleKey, setRippleKey] = useState(0);
   const [remoteBuzz, setRemoteBuzz] = useState<BuzzEntry | null>(null);
 
-  // Subscribe to room state, guest joins, and active player claims
+  // Emoji reaction burst & cooldown state (10 taps max, then 5s cooldown)
+  const reactionStorageKey = `jeopardy_reaction_limit_${roomId}`;
+  const [reactionTaps, setReactionTaps] = useState<number>(() => {
+    try {
+      const raw = window.sessionStorage.getItem(reactionStorageKey);
+      if (!raw) return 0;
+      const parsed = JSON.parse(raw) as { taps?: number; cooldownUntil?: number };
+      if (parsed.cooldownUntil && parsed.cooldownUntil > Date.now()) {
+        return BUZZER_CONSTRAINTS.MAX_REACTIONS_BURST;
+      }
+      return typeof parsed.taps === 'number' && parsed.taps < BUZZER_CONSTRAINTS.MAX_REACTIONS_BURST
+        ? parsed.taps
+        : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [reactionCooldownUntil, setReactionCooldownUntil] = useState<number>(() => {
+    try {
+      const raw = window.sessionStorage.getItem(reactionStorageKey);
+      if (!raw) return 0;
+      const parsed = JSON.parse(raw) as { cooldownUntil?: number };
+      return parsed.cooldownUntil && parsed.cooldownUntil > Date.now() ? parsed.cooldownUntil : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [reactionPop, setReactionPop] = useState<Record<string, number>>({});
+
+  useEffect(() => {
+    if (reactionCooldownUntil <= Date.now()) return;
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setNowTick(now);
+      if (now >= reactionCooldownUntil) {
+        setReactionCooldownUntil(0);
+        setReactionTaps(0);
+        try {
+          window.sessionStorage.removeItem(reactionStorageKey);
+        } catch {
+          // ignore
+        }
+        window.clearInterval(id);
+      }
+    }, 200);
+    return () => window.clearInterval(id);
+  }, [reactionCooldownUntil, reactionStorageKey]);
+
+  const cooldownRemainingMs = Math.max(0, reactionCooldownUntil - nowTick);
+  const reactionOnCooldown = cooldownRemainingMs > 0;
+  const cooldownSecondsLeft = Math.ceil(cooldownRemainingMs / 1000);
+
+  // Subscribe to room state first
   useEffect(() => {
     if (!validRoom) return;
     let firstSnap = true;
@@ -124,15 +180,23 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
       }
     );
 
+    return () => {
+      unsubRoom();
+    };
+  }, [roomId, validRoom]);
+
+  // Only attach player/claim listeners AFTER room exists to avoid premature permission-denied termination
+  const roomExists = room !== null;
+  useEffect(() => {
+    if (!validRoom || !roomExists) return;
     const unsubPlayers = subscribeRoomPlayers(roomId, setRoomJoins);
     const unsubClaims = subscribeRoomClaims(roomId, setClaims);
 
     return () => {
-      unsubRoom();
       unsubPlayers();
       unsubClaims();
     };
-  }, [roomId, validRoom]);
+  }, [roomId, validRoom, roomExists]);
 
   // If this device has a saved identity on reload, ensure claim is still ours
   useEffect(() => {
@@ -374,6 +438,52 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
       buzzedAtMs: nowMs,
     }).catch(() => {
       // Silently ignore network edge error; optimistic pressed state remains until next tile
+    });
+  };
+
+  const handleSendReaction = (type: ReactionType, emoji: string) => {
+    if (!identity || !roomExists || reactionOnCooldown) return;
+
+    const nextTaps = reactionTaps + 1;
+    setReactionPop((prev) => ({ ...prev, [type]: (prev[type] ?? 0) + 1 }));
+    try {
+      navigator.vibrate?.(15);
+    } catch {
+      // Vibration optional
+    }
+
+    if (nextTaps >= BUZZER_CONSTRAINTS.MAX_REACTIONS_BURST) {
+      const until = Date.now() + BUZZER_CONSTRAINTS.REACTION_COOLDOWN_MS;
+      setReactionTaps(BUZZER_CONSTRAINTS.MAX_REACTIONS_BURST);
+      setReactionCooldownUntil(until);
+      setNowTick(Date.now());
+      try {
+        window.sessionStorage.setItem(
+          reactionStorageKey,
+          JSON.stringify({ taps: nextTaps, cooldownUntil: until })
+        );
+      } catch {
+        // ignore
+      }
+    } else {
+      setReactionTaps(nextTaps);
+      try {
+        window.sessionStorage.setItem(
+          reactionStorageKey,
+          JSON.stringify({ taps: nextTaps, cooldownUntil: 0 })
+        );
+      } catch {
+        // ignore
+      }
+    }
+
+    sendReaction(roomId, {
+      type,
+      emoji,
+      playerKey: identity.playerKey,
+      playerName: identity.playerName,
+    }).catch(() => {
+      // Non-fatal
     });
   };
 
@@ -680,6 +790,43 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
             </p>
           </>
         )}
+      </section>
+
+      {/* Fixed-Height Live Reaction Strip (keeps buzzer dock position locked!) */}
+      <section className="h-14 shrink-0 bg-stage-900/75 border-t border-stage-700/60 px-3 flex items-center justify-between gap-2">
+        <div className="flex items-center justify-center gap-2 flex-1">
+          {REACTION_OPTIONS.map((opt) => (
+            <button
+              key={opt.type}
+              type="button"
+              disabled={reactionOnCooldown}
+              onClick={() => handleSendReaction(opt.type, opt.emoji)}
+              aria-label={`Send ${opt.label} reaction`}
+              className={`touch-manipulation h-10 w-12 rounded-xl border flex items-center justify-center text-2xl transition-colors ${
+                reactionOnCooldown
+                  ? 'bg-stage-900/50 border-stage-800 opacity-40 cursor-not-allowed'
+                  : 'bg-stage-850 border-stage-600 hover:border-gold-400 active:bg-stage-700 cursor-pointer'
+              }`}
+            >
+              <span
+                key={`${opt.type}-${reactionPop[opt.type] ?? 0}`}
+                className={reactionPop[opt.type] ? 'inline-block animate-reaction-pop' : 'inline-block'}
+                aria-hidden="true"
+              >
+                {opt.emoji}
+              </span>
+            </button>
+          ))}
+        </div>
+        <div className="w-16 shrink-0 text-right font-mono text-[11px] font-bold tabular-nums">
+          {reactionOnCooldown ? (
+            <span className="text-amber-300">Wait {cooldownSecondsLeft}s</span>
+          ) : (
+            <span className="text-slate-400">
+              {BUZZER_CONSTRAINTS.MAX_REACTIONS_BURST - reactionTaps} left
+            </span>
+          )}
+        </div>
       </section>
 
       {/* Zone 3: Strictly Fixed-Height Buzzer Dock (position NEVER shifts!) */}

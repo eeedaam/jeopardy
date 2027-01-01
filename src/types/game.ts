@@ -103,7 +103,29 @@ export const BUZZER_CONSTRAINTS = {
   MAX_EMOJI_LEN: 16,
   MAX_TILE_KEY_LEN: 32,
   MAX_EPOCH: 1000000,
+  MAX_REACTIONS_BURST: 10,
+  REACTION_COOLDOWN_MS: 5000,
 } as const;
+
+export type ReactionType = 'thumbs_up' | 'heart' | 'laugh' | 'cry';
+
+export const REACTION_OPTIONS: ReadonlyArray<{ type: ReactionType; emoji: string; label: string }> = [
+  { type: 'thumbs_up', emoji: '👍', label: 'Thumbs up' },
+  { type: 'heart', emoji: '❤️', label: 'Heart' },
+  { type: 'laugh', emoji: '😂', label: 'Laugh' },
+  { type: 'cry', emoji: '😢', label: 'Cry' },
+];
+
+export interface RoomReaction {
+  id: string;
+  type: ReactionType;
+  emoji: string;
+  playerKey: string;
+  playerName: string;
+  clientMs: number;
+  leftPercent: number;
+  driftPx: number;
+}
 
 export interface BuzzerRoomTeam {
   id: string;
