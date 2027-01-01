@@ -3,9 +3,12 @@ import {
   createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
+  isSignInWithEmailLink,
   sendEmailVerification,
   sendPasswordResetEmail,
+  sendSignInLinkToEmail,
   signInWithEmailAndPassword,
+  signInWithEmailLink,
   signInWithPopup,
   signOut,
   type User,
@@ -95,7 +98,10 @@ export function getAuthErrorMessage(error: unknown): string {
     case 'auth/invalid-email':
       return 'Please enter a valid email address.';
     case 'auth/operation-not-allowed':
-      return 'Email/Password sign-in is not enabled yet in Firebase Console (Authentication → Sign-in method).';
+      return 'This sign-in method is not enabled yet in Firebase Console (Authentication → Sign-in method → Email/Password).';
+    case 'auth/invalid-action-code':
+    case 'auth/expired-action-code':
+      return 'That sign-in link has expired or was already used. Please request a new link.';
     case 'auth/popup-blocked':
       return 'Popup blocked by browser. Allow popups for this site and try again.';
     case 'auth/unauthorized-domain':
@@ -144,6 +150,47 @@ export async function refreshEmailVerification(user: User): Promise<User | null>
 
 export async function sendResetPassword(email: string): Promise<void> {
   await sendPasswordResetEmail(auth, email.trim());
+}
+
+const EMAIL_LINK_STORAGE_KEY = 'jeopardyEmailForSignIn';
+
+export async function sendEmailSignInLink(email: string): Promise<void> {
+  const trimmed = email.trim();
+  const returnUrl = `${window.location.origin}${window.location.pathname}`;
+  await sendSignInLinkToEmail(auth, trimmed, {
+    url: returnUrl,
+    handleCodeInApp: true,
+  });
+  try {
+    window.localStorage.setItem(EMAIL_LINK_STORAGE_KEY, trimmed);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function isEmailSignInLinkUrl(href: string = window.location.href): boolean {
+  return isSignInWithEmailLink(auth, href);
+}
+
+export function getSavedEmailForSignIn(): string | null {
+  try {
+    return window.localStorage.getItem(EMAIL_LINK_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export async function completeEmailLinkSignIn(
+  email: string,
+  href: string = window.location.href
+): Promise<User> {
+  const result = await signInWithEmailLink(auth, email.trim(), href);
+  try {
+    window.localStorage.removeItem(EMAIL_LINK_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+  return result.user;
 }
 
 export async function signOutUser(): Promise<void> {

@@ -17,6 +17,10 @@ import {
 } from './types/game';
 import {
   auth,
+  completeEmailLinkSignIn,
+  getAuthErrorMessage,
+  getSavedEmailForSignIn,
+  isEmailSignInLinkUrl,
   signOutUser,
   testConnection,
 } from './lib/firebase';
@@ -57,7 +61,7 @@ import { HostMenuModal } from './components/HostMenuModal';
 import { TeamManagerModal } from './components/TeamManagerModal';
 import { GameResultsModal } from './components/GameResultsModal';
 import { ConfirmNewBlankModal } from './components/ConfirmNewBlankModal';
-import { AuthModal } from './components/AuthModal';
+import { AuthModal, type AuthViewStep } from './components/AuthModal';
 import { PrintAnswerKey } from './components/PrintAnswerKey';
 
 let teamIdCounter = 1;
@@ -109,7 +113,9 @@ export default function App() {
   const [resultsOpen, setResultsOpen] = useState(false);
   const [confirmNewBlankOpen, setConfirmNewBlankOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authInitialStep, setAuthInitialStep] = useState<AuthViewStep>('CHOOSE');
   const [pendingAfterAuth, setPendingAfterAuth] = useState<'NONE' | 'SAVE_CLOUD' | 'SAVE_AND_RESET' | 'EDIT_ROUTE'>('NONE');
+  const emailLinkHandledRef = useRef(false);
   const [editGateState, setEditGateState] = useState<
     | null
     | { type: 'SIGN_IN_REQUIRED'; title?: string }
@@ -188,6 +194,32 @@ export default function App() {
     });
     return unsub;
   }, []);
+
+  // Complete passwordless Email Link sign-in if the user arrived via an email link
+  useEffect(() => {
+    if (emailLinkHandledRef.current) return;
+    if (!isEmailSignInLinkUrl(window.location.href)) return;
+    emailLinkHandledRef.current = true;
+
+    const savedEmail = getSavedEmailForSignIn();
+    if (!savedEmail) {
+      // Opened on a different browser/device: prompt once for their email address
+      setAuthInitialStep('EMAIL_LINK_CONFIRM');
+      setAuthModalOpen(true);
+      return;
+    }
+
+    (async () => {
+      try {
+        const signedUser = await completeEmailLinkSignIn(savedEmail, window.location.href);
+        window.history.replaceState(null, '', window.location.pathname);
+        showToast(`Signed in as ${signedUser.email ?? savedEmail}.`);
+      } catch (error) {
+        window.history.replaceState(null, '', window.location.pathname);
+        showToast(getAuthErrorMessage(error));
+      }
+    })();
+  }, [showToast]);
 
   // Load user's saved cloud games when signed in
   const refreshCloudGames = useCallback(async (uid: string) => {
@@ -833,12 +865,14 @@ export default function App() {
   };
 
   const handleOpenSignIn = () => {
+    setAuthInitialStep('CHOOSE');
     setPendingAfterAuth('NONE');
     setAuthModalOpen(true);
   };
 
   const handleAuthenticated = async (signedUser: User) => {
     setAuthModalOpen(false);
+    setAuthInitialStep('CHOOSE');
     const nextAction = pendingAfterAuth;
     setPendingAfterAuth('NONE');
     showToast(`Signed in as ${signedUser.email ?? 'your account'}.`);
@@ -1433,8 +1467,10 @@ export default function App() {
 
         <AuthModal
           open={authModalOpen}
+          initialStep={authInitialStep}
           onClose={() => {
             setAuthModalOpen(false);
+            setAuthInitialStep('CHOOSE');
             setPendingAfterAuth('NONE');
           }}
           onAuthenticated={handleAuthenticated}

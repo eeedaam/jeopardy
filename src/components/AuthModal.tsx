@@ -1,46 +1,60 @@
 import { type FormEvent, useEffect, useState } from 'react';
-import { ArrowLeft, Mail, X } from 'lucide-react';
+import { ArrowLeft, Link2, Mail, X } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import {
+  completeEmailLinkSignIn,
   getAuthErrorMessage,
   refreshEmailVerification,
   resendVerificationEmail,
+  sendEmailSignInLink,
   sendResetPassword,
   signInWithEmail,
   signInWithGoogle,
   signUpWithEmail,
 } from '../lib/firebase';
 
-type AuthViewStep = 'CHOOSE' | 'EMAIL' | 'VERIFY';
+export type AuthViewStep = 'CHOOSE' | 'EMAIL_LINK' | 'EMAIL_LINK_CONFIRM' | 'EMAIL' | 'VERIFY';
 type EmailTab = 'SIGN_IN' | 'SIGN_UP';
 
 interface AuthModalProps {
   open: boolean;
+  initialStep?: AuthViewStep;
   onClose: () => void;
   onAuthenticated: (user: User) => void;
 }
 
-export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
-  const [step, setStep] = useState<AuthViewStep>('CHOOSE');
+export function AuthModal({
+  open,
+  initialStep = 'CHOOSE',
+  onClose,
+  onAuthenticated,
+}: AuthModalProps) {
+  const [step, setStep] = useState<AuthViewStep>(initialStep);
   const [emailTab, setEmailTab] = useState<EmailTab>('SIGN_IN');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const [linkSentTo, setLinkSentTo] = useState<string | null>(null);
   const [pendingUser, setPendingUser] = useState<User | null>(null);
 
   useEffect(() => {
     if (!open) return;
-    setStep('CHOOSE');
+    setStep(initialStep);
     setEmailTab('SIGN_IN');
     setEmail('');
     setPassword('');
     setBusy(false);
     setErrorMsg(null);
-    setInfoMsg(null);
+    setInfoMsg(
+      initialStep === 'EMAIL_LINK_CONFIRM'
+        ? 'Confirm the email address you used to request this sign-in link.'
+        : null
+    );
+    setLinkSentTo(null);
     setPendingUser(null);
-  }, [open]);
+  }, [open, initialStep]);
 
   if (!open) return null;
 
@@ -55,6 +69,52 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
       } else {
         setInfoMsg('Sign-in cancelled. If the popup closed automatically, allow popups or open the app in a new tab.');
       }
+    } catch (error) {
+      setErrorMsg(getAuthErrorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSendEmailLink = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setInfoMsg(null);
+
+    const trimmed = email.trim();
+    if (!trimmed) {
+      setErrorMsg('Please enter your email address.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      await sendEmailSignInLink(trimmed);
+      setLinkSentTo(trimmed);
+      setInfoMsg(`Sign-in link sent to ${trimmed}. Check your inbox (and spam folder) and click the link to sign in.`);
+    } catch (error) {
+      setErrorMsg(getAuthErrorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmEmailLink = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setInfoMsg(null);
+
+    const trimmed = email.trim();
+    if (!trimmed) {
+      setErrorMsg('Please enter your email address.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const signedUser = await completeEmailLinkSignIn(trimmed);
+      window.history.replaceState(null, '', window.location.pathname);
+      onAuthenticated(signedUser);
     } catch (error) {
       setErrorMsg(getAuthErrorMessage(error));
     } finally {
@@ -162,7 +222,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
         {/* Header */}
         <div className="flex items-start justify-between gap-4 pb-4 border-b border-stage-700">
           <div className="flex items-center gap-2">
-            {step === 'EMAIL' && (
+            {(step === 'EMAIL' || step === 'EMAIL_LINK') && (
               <button
                 type="button"
                 disabled={busy}
@@ -170,6 +230,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
                   setStep('CHOOSE');
                   setErrorMsg(null);
                   setInfoMsg(null);
+                  setLinkSentTo(null);
                 }}
                 aria-label="Back to sign-in options"
                 className="p-1.5 rounded-lg text-slate-300 hover:bg-stage-800 hover:text-white transition-colors cursor-pointer"
@@ -179,11 +240,21 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
             )}
             <div>
               <h2 className="font-display-board text-3xl font-bold text-gold-400 leading-none">
-                {step === 'VERIFY' ? 'Verify Email' : 'Sign In'}
+                {step === 'VERIFY'
+                  ? 'Verify Email'
+                  : step === 'EMAIL_LINK'
+                  ? 'Email Sign-In Link'
+                  : step === 'EMAIL_LINK_CONFIRM'
+                  ? 'Complete Sign-In'
+                  : 'Sign In'}
               </h2>
               <p className="text-xs text-slate-400 mt-1">
                 {step === 'VERIFY'
                   ? 'Confirm your inbox to enable cloud URLs.'
+                  : step === 'EMAIL_LINK'
+                  ? 'We will email you a one-tap link—no password needed.'
+                  : step === 'EMAIL_LINK_CONFIRM'
+                  ? 'Confirm your email to finish signing in on this device.'
                   : 'Save your games to permanent short cloud URLs.'}
               </p>
             </div>
@@ -211,7 +282,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
           </p>
         )}
 
-        {/* Step 1: Choose Google or Email */}
+        {/* Step 1: Choose Google, Email Link, or Email & Password */}
         {step === 'CHOOSE' && (
           <div className="mt-5 flex flex-col gap-3">
             <button
@@ -245,6 +316,21 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
               type="button"
               disabled={busy}
               onClick={() => {
+                setStep('EMAIL_LINK');
+                setErrorMsg(null);
+                setInfoMsg(null);
+                setLinkSentTo(null);
+              }}
+              className="w-full flex items-center justify-center gap-2.5 px-4 py-3 rounded-lg bg-gold-500 text-stage-950 text-sm font-bold hover:bg-gold-400 disabled:opacity-60 transition-colors cursor-pointer"
+            >
+              <Link2 className="w-4 h-4" />
+              Continue with Email Link
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
                 setStep('EMAIL');
                 setErrorMsg(null);
                 setInfoMsg(null);
@@ -252,12 +338,76 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
               className="w-full flex items-center justify-center gap-2.5 px-4 py-3 rounded-lg bg-stage-800 border border-stage-600 text-white text-sm font-semibold hover:bg-stage-700 disabled:opacity-60 transition-colors cursor-pointer"
             >
               <Mail className="w-4 h-4 text-gold-400" />
-              Continue with Email
+              Email &amp; Password
             </button>
           </div>
         )}
 
-        {/* Step 2: Email & Password Form */}
+        {/* Step 2A: Passwordless Email Sign-In Link */}
+        {step === 'EMAIL_LINK' && (
+          <form onSubmit={handleSendEmailLink} className="mt-5 space-y-4">
+            <div>
+              <label htmlFor="auth-link-email" className="block text-xs font-semibold text-slate-400 mb-1.5">
+                Email
+              </label>
+              <input
+                id="auth-link-email"
+                type="email"
+                autoComplete="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@example.com"
+                autoFocus
+                className="w-full bg-stage-900 border border-stage-700 rounded-lg px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-gold-500"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full px-4 py-2.5 rounded-lg bg-gold-500 text-stage-950 text-sm font-bold hover:bg-gold-400 disabled:opacity-60 transition-colors cursor-pointer"
+            >
+              {busy
+                ? 'Sending...'
+                : linkSentTo
+                ? 'Resend Sign-In Link'
+                : 'Send Sign-In Link'}
+            </button>
+          </form>
+        )}
+
+        {/* Step 2B: Confirm Email when link opened on a different device */}
+        {step === 'EMAIL_LINK_CONFIRM' && (
+          <form onSubmit={handleConfirmEmailLink} className="mt-5 space-y-4">
+            <div>
+              <label htmlFor="auth-confirm-email" className="block text-xs font-semibold text-slate-400 mb-1.5">
+                Your Email Address
+              </label>
+              <input
+                id="auth-confirm-email"
+                type="email"
+                autoComplete="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@example.com"
+                autoFocus
+                className="w-full bg-stage-900 border border-stage-700 rounded-lg px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-gold-500"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full px-4 py-2.5 rounded-lg bg-gold-500 text-stage-950 text-sm font-bold hover:bg-gold-400 disabled:opacity-60 transition-colors cursor-pointer"
+            >
+              {busy ? 'Signing in...' : 'Finish Sign In'}
+            </button>
+          </form>
+        )}
+
+        {/* Step 2C: Email & Password Form */}
         {step === 'EMAIL' && (
           <form onSubmit={handleEmailSubmit} className="mt-5 space-y-4">
             <div className="flex items-center gap-1 p-1 bg-stage-900 rounded-lg border border-stage-700">
