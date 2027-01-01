@@ -1,4 +1,5 @@
-import { Copy, Edit3, Plus, Printer, QrCode, RotateCcw, Trophy, Users, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Copy, Edit3, Plus, QrCode, RotateCcw, Trophy, Users, X } from 'lucide-react';
 
 interface HostMenuModalProps {
   open: boolean;
@@ -10,7 +11,6 @@ interface HostMenuModalProps {
   onOpenResults: () => void;
   onResetProgress: () => void;
   onCopyPlayUrl: () => void;
-  onPrintAnswerKey: () => void;
   onCopyBuzzerUrl: () => void;
   onCreateNew: () => void;
 }
@@ -25,10 +25,17 @@ export function HostMenuModal({
   onOpenResults,
   onResetProgress,
   onCopyPlayUrl,
-  onPrintAnswerKey,
   onCopyBuzzerUrl,
   onCreateNew,
 }: HostMenuModalProps) {
+  const [confirmingReset, setConfirmingReset] = useState(false);
+
+  useEffect(() => {
+    if (!open) {
+      setConfirmingReset(false);
+    }
+  }, [open]);
+
   if (!open) return null;
 
   return (
@@ -79,14 +86,43 @@ export function HostMenuModal({
             <Trophy className="w-4 h-4 text-gold-400" />
             Show Final Results
           </button>
-          <button
-            type="button"
-            onClick={onResetProgress}
-            className="w-full inline-flex items-center gap-2.5 px-4 py-2.5 rounded-lg bg-stage-800 border border-stage-700 text-sm font-semibold text-white hover:bg-stage-700 transition-colors cursor-pointer"
-          >
-            <RotateCcw className="w-4 h-4 text-slate-300" />
-            Reset Played Tiles &amp; Scores
-          </button>
+
+          {confirmingReset ? (
+            <div className="rounded-lg bg-rose-950/60 border border-rose-500/60 p-3 flex flex-col gap-2.5">
+              <p className="text-xs font-semibold text-rose-100 leading-snug">
+                Are you sure? This will restore all tiles and reset every team&apos;s score to 0.
+              </p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmingReset(false);
+                    onResetProgress();
+                  }}
+                  className="flex-1 px-3 py-2 rounded-lg bg-rose-600 text-white text-xs font-bold hover:bg-rose-500 transition-colors cursor-pointer"
+                >
+                  Yes, Reset
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmingReset(false)}
+                  className="flex-1 px-3 py-2 rounded-lg bg-stage-800 border border-stage-600 text-slate-200 text-xs font-semibold hover:bg-stage-700 transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmingReset(true)}
+              className="w-full inline-flex items-center gap-2.5 px-4 py-2.5 rounded-lg bg-stage-800 border border-stage-700 text-sm font-semibold text-white hover:bg-stage-700 transition-colors cursor-pointer"
+            >
+              <RotateCcw className="w-4 h-4 text-slate-300" />
+              Reset Played Tiles &amp; Scores
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onCopyPlayUrl}
@@ -94,14 +130,6 @@ export function HostMenuModal({
           >
             <Copy className="w-4 h-4 text-slate-300" />
             Copy Unique Play URL
-          </button>
-          <button
-            type="button"
-            onClick={onPrintAnswerKey}
-            className="w-full inline-flex items-center gap-2.5 px-4 py-2.5 rounded-lg bg-stage-800 border border-stage-700 text-sm font-semibold text-white hover:bg-stage-700 transition-colors cursor-pointer"
-          >
-            <Printer className="w-4 h-4 text-slate-300" />
-            Print Host Answer Key
           </button>
           <button
             type="button"

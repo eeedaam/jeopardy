@@ -1,6 +1,7 @@
 import {
   collection,
   doc,
+  getDoc,
   limit,
   onSnapshot,
   query,
@@ -70,6 +71,22 @@ export function isValidRoomId(roomId: string | null | undefined): roomId is stri
       roomId.length <= BUZZER_CONSTRAINTS.MAX_ROOM_ID_LEN &&
       GAME_CONSTRAINTS.VALID_ID_REGEX.test(roomId)
   );
+}
+
+export async function fetchExistingRoomState(
+  roomId: string
+): Promise<{ activeTileEpoch: number; hostId: string } | null> {
+  try {
+    const snap = await getDoc(doc(db, 'rooms', roomId));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return {
+      activeTileEpoch: typeof d.activeTileEpoch === 'number' ? d.activeTileEpoch : 0,
+      hostId: typeof d.hostId === 'string' ? d.hostId : '',
+    };
+  } catch {
+    return null;
+  }
 }
 
 /** Formats exact hour:minute:second.millisecond in the local timezone. */
