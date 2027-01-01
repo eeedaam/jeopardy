@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Check, Lock, Plus, UserPlus, Zap } from 'lucide-react';
 import {
   BUZZER_CONSTRAINTS,
@@ -13,9 +13,13 @@ import {
   claimPlayerSlot,
   formatBuzzTime,
   getOrCreateGuestSessionId,
+  heartbeatPlayerClaim,
+  isClaimActivelyHeldByOther,
   isValidRoomId,
   joinRoomAsNewPlayer,
+  measureServerClockOffset,
   releasePlayerSlot,
+  selectBestClockSample,
   sendReaction,
   submitBuzz,
   subscribeBuzzerRoom,
@@ -24,6 +28,7 @@ import {
   subscribeTileBuzzes,
   toSafePlayerKey,
   validatePlayerName,
+  type ClockSyncSample,
 } from '../lib/buzzerService';
 import { playSound } from '../lib/audio';
 
@@ -103,58 +108,86 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
   const [rippleKey, setRippleKey] = useState(0);
   const [remoteBuzz, setRemoteBuzz] = useState<BuzzEntry | null>(null);
 
-  // Emoji reaction burst & cooldown state (10 taps max, then 5s cooldown)
-  const reactionStorageKey = `jeopardy_reaction_limit_${roomId}`;
-  const [reactionTaps, setReactionTaps] = useState<number>(() => {
-    try {
-      const raw = window.sessionStorage.getItem(reactionStorageKey);
-      if (!raw) return 0;
-      const parsed = JSON.parse(raw) as { taps?: number; cooldownUntil?: number };
-      if (parsed.cooldownUntil && parsed.cooldownUntil > Date.now()) {
-        return BUZZER_CONSTRAINTS.MAX_REACTIONS_BURST;
-      }
-      return typeof parsed.taps === 'number' && parsed.taps < BUZZER_CONSTRAINTS.MAX_REACTIONS_BURST
-        ? parsed.taps
-        : 0;
-    } catch {
-      return 0;
-    }
-  });
-  const [reactionCooldownUntil, setReactionCooldownUntil] = useState<number>(() => {
-    try {
-      const raw = window.sessionStorage.getItem(reactionStorageKey);
-      if (!raw) return 0;
-      const parsed = JSON.parse(raw) as { cooldownUntil?: number };
-      return parsed.cooldownUntil && parsed.cooldownUntil > Date.now() ? parsed.cooldownUntil : 0;
-    } catch {
-      return 0;
-    }
-  });
+  // Live server clock-offset sync (NTP-style ping every 3 minutes, piggybacked on claim heartbeat)
+  const clockSamplesRef = useRef<ClockSyncSample[]>([]);
+  const clockOffsetRef = useRef<number>(0);
+  const clockRttRef = useRef<number | null>(null);
+  const clockSyncedRef = useRef<boolean>(false);
+  const lastPingAtRef = useRef<number>(0);
+  const lastHeartbeatWriteRef = useRef<number>(0);
+
+  // Emoji reaction rate-limiting state (persisted per room + player):
+  // - 1 emoji per 1 second
+  // - 10 emojis within 20 seconds -> 5-second cooldown
+  // - Disabled permanently after 100 emojis for this player
+  const reactionStorageKey = identity
+    ? `jeopardy_rx_v2_${roomId}_${identity.playerKey}`
+    : `jeopardy_rx_v2_${roomId}_anon`;
+  const [rxTimestamps, setRxTimestamps] = useState<number[]>([]);
+  const [rxTotal, setRxTotal] = useState<number>(0);
+  const [rxCooldownUntil, setRxCooldownUntil] = useState<number>(0);
+  const [rxLastTapMs, setRxLastTapMs] = useState<number>(0);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [reactionPop, setReactionPop] = useState<Record<string, number>>({});
 
+  // Load persisted reaction counts when player identity changes
   useEffect(() => {
-    if (reactionCooldownUntil <= Date.now()) return;
+    try {
+      const raw = window.localStorage.getItem(reactionStorageKey);
+      if (!raw) {
+        setRxTimestamps([]);
+        setRxTotal(0);
+        setRxCooldownUntil(0);
+        setRxLastTapMs(0);
+        return;
+      }
+      const parsed = JSON.parse(raw) as {
+        timestamps?: number[];
+        total?: number;
+        cooldownUntil?: number;
+        lastTapMs?: number;
+      };
+      const now = Date.now();
+      const validTs = Array.isArray(parsed.timestamps)
+        ? parsed.timestamps.filter((t) => typeof t === 'number' && now - t < BUZZER_CONSTRAINTS.REACTION_WINDOW_MS)
+        : [];
+      setRxTimestamps(validTs);
+      setRxTotal(typeof parsed.total === 'number' ? parsed.total : 0);
+      setRxCooldownUntil(
+        typeof parsed.cooldownUntil === 'number' && parsed.cooldownUntil > now
+          ? parsed.cooldownUntil
+          : 0
+      );
+      setRxLastTapMs(typeof parsed.lastTapMs === 'number' ? parsed.lastTapMs : 0);
+    } catch {
+      // ignore
+    }
+  }, [reactionStorageKey]);
+
+  // Fast UI ticker for reaction cooldowns & 1s pacing; slower tick when picking a player so expired claims unlock live
+  useEffect(() => {
+    const intervalMs = !identity
+      ? 5000
+      : rxCooldownUntil > Date.now() || Date.now() - rxLastTapMs < BUZZER_CONSTRAINTS.REACTION_MIN_INTERVAL_MS
+      ? 200
+      : 1000;
     const id = window.setInterval(() => {
       const now = Date.now();
       setNowTick(now);
-      if (now >= reactionCooldownUntil) {
-        setReactionCooldownUntil(0);
-        setReactionTaps(0);
-        try {
-          window.sessionStorage.removeItem(reactionStorageKey);
-        } catch {
-          // ignore
-        }
-        window.clearInterval(id);
+      if (rxCooldownUntil > 0 && now >= rxCooldownUntil) {
+        setRxCooldownUntil(0);
+        setRxTimestamps((prev) => prev.filter((t) => now - t < BUZZER_CONSTRAINTS.REACTION_WINDOW_MS));
       }
-    }, 200);
+    }, intervalMs);
     return () => window.clearInterval(id);
-  }, [reactionCooldownUntil, reactionStorageKey]);
+  }, [identity, rxCooldownUntil, rxLastTapMs]);
 
-  const cooldownRemainingMs = Math.max(0, reactionCooldownUntil - nowTick);
-  const reactionOnCooldown = cooldownRemainingMs > 0;
-  const cooldownSecondsLeft = Math.ceil(cooldownRemainingMs / 1000);
+  const rxLimitReached = rxTotal >= BUZZER_CONSTRAINTS.REACTION_TOTAL_LIMIT;
+  const rxCooldownRemainingMs = Math.max(0, rxCooldownUntil - nowTick);
+  const rxOnCooldown = rxCooldownRemainingMs > 0;
+  const rxOnOneSecPace = nowTick - rxLastTapMs < BUZZER_CONSTRAINTS.REACTION_MIN_INTERVAL_MS;
+  const rxDisabled = rxLimitReached || rxOnCooldown || rxOnOneSecPace;
+  const cooldownSecondsLeft = Math.ceil(rxCooldownRemainingMs / 1000);
 
   // Subscribe to room state first
   useEffect(() => {
@@ -198,16 +231,108 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
     };
   }, [roomId, validRoom, roomExists]);
 
-  // If this device has a saved identity on reload, ensure claim is still ours
+  // If this device has a saved identity on reload, ensure claim is still ours or re-claim if unlocked
   useEffect(() => {
     if (!validRoom || !room || !identity) return;
     const currentClaim = claims[identity.playerKey];
     if (currentClaim && currentClaim.active && currentClaim.sessionId !== deviceSessionId) {
-      setIdentity(null);
-      saveIdentity(null, roomId);
-      setSelectError(`${identity.playerName} is currently selected on another device.`);
+      if (isClaimActivelyHeldByOther(currentClaim, deviceSessionId)) {
+        setIdentity(null);
+        saveIdentity(null, roomId);
+        setSelectError(`${identity.playerName} is currently active on another device.`);
+      }
     }
   }, [validRoom, room, identity, claims, deviceSessionId, roomId]);
+
+  // Send periodic heartbeat while connected so active claims stay locked;
+  // piggyback a live NTP-style server clock-offset ping on join and every 3 minutes.
+  useEffect(() => {
+    if (!validRoom || !roomExists || !identity) return;
+
+    let cancelled = false;
+    let fastRetryTimer: number | null = null;
+
+    const runClockPing = async (allowFastRetry: boolean) => {
+      if (cancelled) return;
+      const now = Date.now();
+      lastPingAtRef.current = now;
+      lastHeartbeatWriteRef.current = now;
+      const sample = await measureServerClockOffset(
+        roomId,
+        identity.playerKey,
+        identity.teamId,
+        identity.playerName,
+        deviceSessionId
+      );
+      if (cancelled || !sample) return;
+
+      const { samples, best } = selectBestClockSample(clockSamplesRef.current, sample);
+      clockSamplesRef.current = samples;
+      clockOffsetRef.current = best.offsetMs;
+      clockRttRef.current = best.rttMs;
+      clockSyncedRef.current = true;
+
+      // If the very first ping hit a cold/slow connection, do one quick warm follow-up.
+      if (allowFastRetry && sample.rttMs > BUZZER_CONSTRAINTS.SERVER_PING_GOOD_RTT_MS) {
+        fastRetryTimer = window.setTimeout(() => {
+          void runClockPing(false);
+        }, BUZZER_CONSTRAINTS.SERVER_PING_FAST_RETRY_MS);
+      }
+    };
+
+    // Reset samples when switching player identity, then ping immediately (zero extra write vs. old heartbeat).
+    clockSamplesRef.current = [];
+    clockOffsetRef.current = 0;
+    clockRttRef.current = null;
+    clockSyncedRef.current = false;
+    void runClockPing(true);
+
+    const heartbeatId = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      // Skip heartbeat if a ping already refreshed the claim within the last 10 seconds.
+      if (Date.now() - lastHeartbeatWriteRef.current < BUZZER_CONSTRAINTS.CLAIM_HEARTBEAT_MS / 2) {
+        return;
+      }
+      lastHeartbeatWriteRef.current = Date.now();
+      void heartbeatPlayerClaim(
+        roomId,
+        identity.playerKey,
+        identity.teamId,
+        identity.playerName,
+        deviceSessionId
+      );
+    }, BUZZER_CONSTRAINTS.CLAIM_HEARTBEAT_MS);
+
+    const pingId = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      void runClockPing(false);
+    }, BUZZER_CONSTRAINTS.SERVER_PING_INTERVAL_MS);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastPingAtRef.current >= BUZZER_CONSTRAINTS.SERVER_PING_INTERVAL_MS) {
+        void runClockPing(false);
+      }
+    };
+
+    const onDisconnect = () => {
+      void releasePlayerSlot(roomId, identity.playerKey, identity.teamId, identity.playerName, deviceSessionId);
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onDisconnect);
+    window.addEventListener('beforeunload', onDisconnect);
+
+    return () => {
+      cancelled = true;
+      if (fastRetryTimer !== null) window.clearTimeout(fastRetryTimer);
+      window.clearInterval(heartbeatId);
+      window.clearInterval(pingId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onDisconnect);
+      window.removeEventListener('beforeunload', onDisconnect);
+    };
+  }, [validRoom, roomExists, roomId, identity, deviceSessionId]);
 
   // Reset local press whenever the host advances to a new tile epoch
   const activeTileEpoch = room?.activeTileEpoch ?? 0;
@@ -266,16 +391,6 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
     () => mergedTeams.reduce((sum, t) => sum + t.players.length, 0),
     [mergedTeams]
   );
-
-  const allExistingNamesLower = useMemo(() => {
-    const set = new Set<string>();
-    for (const t of mergedTeams) {
-      for (const p of t.players) {
-        set.add(p.trim().toLowerCase());
-      }
-    }
-    return set;
-  }, [mergedTeams]);
 
   // Default selected team ID when opening Add New Player form
   useEffect(() => {
@@ -347,14 +462,63 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
     }
 
     const trimmed = newPlayerName.trim();
-    if (allExistingNamesLower.has(trimmed.toLowerCase())) {
-      setJoinError('That player name is already taken. Please pick a unique name.');
-      return;
-    }
-
     const targetTeam = mergedTeams.find((t) => t.id === selectedTeamId);
     if (!targetTeam) {
       setJoinError('Please select a team.');
+      return;
+    }
+
+    // Check if this name already exists on the roster.
+    // If it exists AND is actively held by another connected device -> block.
+    // If it exists AND is unclaimed/disconnected -> allow reconnecting right into that player!
+    const existingMatch = (() => {
+      const lower = trimmed.toLowerCase();
+      for (const t of mergedTeams) {
+        for (const p of t.players) {
+          if (p.trim().toLowerCase() === lower) {
+            return { team: t, name: p };
+          }
+        }
+      }
+      return null;
+    })();
+
+    if (existingMatch) {
+      const existingKey = toSafePlayerKey(existingMatch.team.id, existingMatch.name);
+      if (isClaimActivelyHeldByOther(claims[existingKey], deviceSessionId)) {
+        setJoinError(`${existingMatch.name} is currently active on another device.`);
+        return;
+      }
+
+      setJoining(true);
+      try {
+        await claimPlayerSlot(roomId, existingKey, existingMatch.team.id, existingMatch.name, deviceSessionId);
+        const next: SelectedGuestIdentity = {
+          roomId,
+          teamId: existingMatch.team.id,
+          teamName: existingMatch.team.name,
+          teamEmoji: existingMatch.team.emoji,
+          playerName: existingMatch.name,
+          playerKey: existingKey,
+        };
+        setIdentity(next);
+        saveIdentity(next, roomId);
+        setNewPlayerName('');
+        setAddingNew(false);
+      } catch (err) {
+        if (err instanceof Error && err.message === 'TAKEN') {
+          setJoinError(`${existingMatch.name} is currently active on another device.`);
+        } else {
+          setJoinError('Could not reclaim this name right now. Please try again.');
+        }
+      } finally {
+        setJoining(false);
+      }
+      return;
+    }
+
+    if (totalPlayers >= BUZZER_CONSTRAINTS.MAX_PLAYERS) {
+      setJoinError(`This game already has the maximum of ${BUZZER_CONSTRAINTS.MAX_PLAYERS} players.`);
       return;
     }
 
@@ -378,7 +542,7 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
       setAddingNew(false);
     } catch (err) {
       if (err instanceof Error && err.message === 'TAKEN') {
-        setJoinError('That player name is already taken. Please pick a unique name.');
+        setJoinError('That player name is currently active on another device.');
       } else if (err instanceof Error && err.message) {
         setJoinError(err.message);
       } else {
@@ -412,14 +576,16 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
   const pressedAtMs =
     localPress && localPress.tileEpoch === activeTileEpoch
       ? localPress.buzzedAtMs
-      : remoteBuzz?.buzzedAtMs ?? null;
+      : remoteBuzz?.effectiveTimeMs ?? remoteBuzz?.buzzedAtMs ?? null;
   const isPressed = pressedAtMs !== null;
   const canBuzz = hasActiveClue && !isPressed && Boolean(identity);
 
   const handleBuzz = () => {
     if (!canBuzz || !room || !identity) return;
-    const nowMs = Date.now();
-    setLocalPress({ tileEpoch: room.activeTileEpoch, buzzedAtMs: nowMs });
+    const rawNowMs = Date.now();
+    const clockSynced = clockSyncedRef.current;
+    const adjustedMs = clockSynced ? Math.round(rawNowMs + clockOffsetRef.current) : rawNowMs;
+    setLocalPress({ tileEpoch: room.activeTileEpoch, buzzedAtMs: adjustedMs });
     setRippleKey((k) => k + 1);
     playSound('buzz', true);
     try {
@@ -435,46 +601,52 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
       teamId: identity.teamId,
       teamName: identity.teamName,
       teamEmoji: identity.teamEmoji,
-      buzzedAtMs: nowMs,
+      buzzedAtMs: adjustedMs,
+      clockSynced,
+      pingRttMs: clockRttRef.current,
     }).catch(() => {
       // Silently ignore network edge error; optimistic pressed state remains until next tile
     });
   };
 
   const handleSendReaction = (type: ReactionType, emoji: string) => {
-    if (!identity || !roomExists || reactionOnCooldown) return;
+    if (!identity || !roomExists || !room?.qrOpen || rxDisabled) return;
 
-    const nextTaps = reactionTaps + 1;
+    const now = Date.now();
+    const recent = rxTimestamps.filter((t) => now - t < BUZZER_CONSTRAINTS.REACTION_WINDOW_MS);
+    const nextTimestamps = [...recent, now];
+    const nextTotal = rxTotal + 1;
+    let nextCooldownUntil = 0;
+
+    if (nextTimestamps.length >= BUZZER_CONSTRAINTS.REACTION_BURST_LIMIT) {
+      nextCooldownUntil = now + BUZZER_CONSTRAINTS.REACTION_COOLDOWN_MS;
+    }
+
     setReactionPop((prev) => ({ ...prev, [type]: (prev[type] ?? 0) + 1 }));
+    setRxTimestamps(nextTimestamps);
+    setRxTotal(nextTotal);
+    setRxLastTapMs(now);
+    setRxCooldownUntil(nextCooldownUntil);
+    setNowTick(now);
+
+    try {
+      window.localStorage.setItem(
+        reactionStorageKey,
+        JSON.stringify({
+          timestamps: nextTimestamps,
+          total: nextTotal,
+          cooldownUntil: nextCooldownUntil,
+          lastTapMs: now,
+        })
+      );
+    } catch {
+      // ignore
+    }
+
     try {
       navigator.vibrate?.(15);
     } catch {
       // Vibration optional
-    }
-
-    if (nextTaps >= BUZZER_CONSTRAINTS.MAX_REACTIONS_BURST) {
-      const until = Date.now() + BUZZER_CONSTRAINTS.REACTION_COOLDOWN_MS;
-      setReactionTaps(BUZZER_CONSTRAINTS.MAX_REACTIONS_BURST);
-      setReactionCooldownUntil(until);
-      setNowTick(Date.now());
-      try {
-        window.sessionStorage.setItem(
-          reactionStorageKey,
-          JSON.stringify({ taps: nextTaps, cooldownUntil: until })
-        );
-      } catch {
-        // ignore
-      }
-    } else {
-      setReactionTaps(nextTaps);
-      try {
-        window.sessionStorage.setItem(
-          reactionStorageKey,
-          JSON.stringify({ taps: nextTaps, cooldownUntil: 0 })
-        );
-      } catch {
-        // ignore
-      }
     }
 
     sendReaction(roomId, {
@@ -690,9 +862,7 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
                         {team.players.map((playerName, idx) => {
                           const pKey = toSafePlayerKey(team.id, playerName);
                           const claim = claims[pKey];
-                          const isTakenByOther = Boolean(
-                            claim && claim.active && claim.sessionId !== deviceSessionId
-                          );
+                          const isTakenByOther = isClaimActivelyHeldByOther(claim, deviceSessionId, nowTick);
                           const isBusy = claimingKey === pKey;
 
                           return (
@@ -792,41 +962,51 @@ export function BuzzerView({ roomId }: BuzzerViewProps) {
         )}
       </section>
 
-      {/* Fixed-Height Live Reaction Strip (keeps buzzer dock position locked!) */}
-      <section className="h-14 shrink-0 bg-stage-900/75 border-t border-stage-700/60 px-3 flex items-center justify-between gap-2">
-        <div className="flex items-center justify-center gap-2 flex-1">
-          {REACTION_OPTIONS.map((opt) => (
-            <button
-              key={opt.type}
-              type="button"
-              disabled={reactionOnCooldown}
-              onClick={() => handleSendReaction(opt.type, opt.emoji)}
-              aria-label={`Send ${opt.label} reaction`}
-              className={`touch-manipulation h-10 w-12 rounded-xl border flex items-center justify-center text-2xl transition-colors ${
-                reactionOnCooldown
-                  ? 'bg-stage-900/50 border-stage-800 opacity-40 cursor-not-allowed'
-                  : 'bg-stage-850 border-stage-600 hover:border-gold-400 active:bg-stage-700 cursor-pointer'
-              }`}
-            >
-              <span
-                key={`${opt.type}-${reactionPop[opt.type] ?? 0}`}
-                className={reactionPop[opt.type] ? 'inline-block animate-reaction-pop' : 'inline-block'}
-                aria-hidden="true"
-              >
-                {opt.emoji}
-              </span>
-            </button>
-          ))}
-        </div>
-        <div className="w-16 shrink-0 text-right font-mono text-[11px] font-bold tabular-nums">
-          {reactionOnCooldown ? (
-            <span className="text-amber-300">Wait {cooldownSecondsLeft}s</span>
-          ) : (
-            <span className="text-slate-400">
-              {BUZZER_CONSTRAINTS.MAX_REACTIONS_BURST - reactionTaps} left
-            </span>
-          )}
-        </div>
+      {/* Fixed-Height Slot: shows emoji reactions ONLY while Host has enlarged QR popup open */}
+      <section className="h-14 shrink-0 px-3 flex items-center justify-between gap-2 bg-stage-900/75 border-t border-stage-700/60">
+        {room.qrOpen ? (
+          <>
+            <div className="flex items-center justify-center gap-2 flex-1">
+              {REACTION_OPTIONS.map((opt) => (
+                <button
+                  key={opt.type}
+                  type="button"
+                  disabled={rxDisabled}
+                  onClick={() => handleSendReaction(opt.type, opt.emoji)}
+                  aria-label={`Send ${opt.label} reaction`}
+                  className={`touch-manipulation h-10 w-12 rounded-xl border flex items-center justify-center text-2xl transition-colors ${
+                    rxDisabled
+                      ? 'bg-stage-900/50 border-stage-800 opacity-40 cursor-not-allowed'
+                      : 'bg-stage-850 border-stage-600 hover:border-gold-400 active:bg-stage-700 cursor-pointer'
+                  }`}
+                >
+                  <span
+                    key={`${opt.type}-${reactionPop[opt.type] ?? 0}`}
+                    className={reactionPop[opt.type] ? 'inline-block animate-reaction-pop' : 'inline-block'}
+                    aria-hidden="true"
+                  >
+                    {opt.emoji}
+                  </span>
+                </button>
+              ))}
+            </div>
+            <div className="w-20 shrink-0 text-right font-mono text-[11px] font-bold tabular-nums">
+              {rxLimitReached ? (
+                <span className="text-slate-500">Limit 100</span>
+              ) : rxOnCooldown ? (
+                <span className="text-amber-300">Wait {cooldownSecondsLeft}s</span>
+              ) : (
+                <span className="text-slate-400">
+                  {BUZZER_CONSTRAINTS.REACTION_TOTAL_LIMIT - rxTotal} left
+                </span>
+              )}
+            </div>
+          </>
+        ) : (
+          <div className="flex-1 text-center text-[11px] font-medium text-slate-500 select-none">
+            &nbsp;
+          </div>
+        )}
       </section>
 
       {/* Zone 3: Strictly Fixed-Height Buzzer Dock (position NEVER shifts!) */}

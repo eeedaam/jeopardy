@@ -420,7 +420,7 @@ export function BuilderView({
               <p className="text-xs text-slate-400 mt-0.5">
                 {user
                   ? `Signed in as ${user.email ?? 'your account'}`
-                  : 'Sign in for short cloud URLs, or use instant browser links.'}
+                  : 'Sign in to create, edit, and save your Jeopardy games.'}
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">

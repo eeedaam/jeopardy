@@ -106,6 +106,14 @@
           "type": "boolean",
           "description": "Whether the host has revealed the correct response."
         },
+        "qrOpen": {
+          "type": "boolean",
+          "description": "Whether the host currently has the enlarged QR code popup open (enables emoji reactions)."
+        },
+        "expiresAtMs": {
+          "type": "number",
+          "description": "Epoch timestamp in milliseconds (24h after creation/last update) when temporary room data expires."
+        },
         "teams": {
           "type": "array",
           "description": "Bounded summary list (max 10) of teams and their player names for guest selection."
@@ -127,6 +135,8 @@
         "isDailyDouble",
         "awaitingWager",
         "answerRevealed",
+        "qrOpen",
+        "expiresAtMs",
         "teams",
         "updatedAt"
       ]
@@ -189,6 +199,10 @@
           "minLength": 1,
           "maxLength": 80
         },
+        "lastSeenMs": {
+          "type": "number",
+          "description": "Client heartbeat epoch timestamp in milliseconds used to expire disconnected claims automatically."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
@@ -200,6 +214,7 @@
         "sessionId",
         "playerName",
         "teamId",
+        "lastSeenMs",
         "updatedAt"
       ]
     },
@@ -245,12 +260,20 @@
         },
         "buzzedAtMs": {
           "type": "number",
-          "description": "Client epoch timestamp in milliseconds recorded at button press."
+          "description": "Server-clock-adjusted epoch timestamp in milliseconds recorded at button press."
+        },
+        "clockSynced": {
+          "type": "boolean",
+          "description": "Whether the buzzer client had a live server clock-offset ping before submitting this buzz."
+        },
+        "pingRttMs": {
+          "type": "number",
+          "description": "Measured round-trip time in milliseconds of the selected server ping sample (0 to 60000)."
         },
         "createdAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Authoritative server timestamp used to break clock skew between devices."
+          "description": "Authoritative server timestamp used to bound clock skew between devices."
         }
       },
       "required": [

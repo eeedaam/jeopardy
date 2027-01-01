@@ -1,7 +1,10 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
@@ -12,6 +15,7 @@ import {
   Timestamp,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   BUZZER_CONSTRAINTS,
@@ -123,7 +127,7 @@ export function isValidRoomId(roomId: string | null | undefined): roomId is stri
 
 export async function fetchExistingRoomState(
   roomId: string
-): Promise<{ activeTileEpoch: number; hostId: string } | null> {
+): Promise<{ activeTileEpoch: number; hostId: string; expiresAtMs: number } | null> {
   try {
     const snap = await getDoc(doc(db, 'rooms', roomId));
     if (!snap.exists()) return null;
@@ -131,10 +135,81 @@ export async function fetchExistingRoomState(
     return {
       activeTileEpoch: typeof d.activeTileEpoch === 'number' ? d.activeTileEpoch : 0,
       hostId: typeof d.hostId === 'string' ? d.hostId : '',
+      expiresAtMs: typeof d.expiresAtMs === 'number' ? d.expiresAtMs : 0,
     };
   } catch {
     return null;
   }
+}
+
+export function isClaimActivelyHeldByOther(
+  claim: PlayerClaim | undefined,
+  mySessionId: string,
+  nowMs: number = Date.now()
+): boolean {
+  if (!claim || !claim.active || claim.sessionId === mySessionId) return false;
+  const lastMs = claim.updatedAtMs ?? claim.lastSeenMs ?? 0;
+  return lastMs > 0 && nowMs - lastMs < BUZZER_CONSTRAINTS.CLAIM_STALE_MS;
+}
+
+export function isClaimCurrentlyActive(
+  claim: PlayerClaim | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!claim || !claim.active) return false;
+  const lastMs = claim.updatedAtMs ?? claim.lastSeenMs ?? 0;
+  return lastMs > 0 && nowMs - lastMs < BUZZER_CONSTRAINTS.CLAIM_STALE_MS;
+}
+
+export interface ClockSyncSample {
+  offsetMs: number;
+  rttMs: number;
+  takenAtMs: number;
+}
+
+/**
+ * Selects the best NTP-style clock offset from recent samples (lowest RTT = tightest error bound).
+ * Resets the window if the newest reading shifts noticeably, ensuring we re-adjust to real clock drift.
+ */
+export function selectBestClockSample(
+  previous: ClockSyncSample[],
+  next: ClockSyncSample
+): { samples: ClockSyncSample[]; best: ClockSyncSample } {
+  const cutoff = next.takenAtMs - BUZZER_CONSTRAINTS.SERVER_PING_SAMPLE_MAX_AGE_MS;
+  const fresh = previous.filter((s) => s.takenAtMs >= cutoff);
+  const prevBest =
+    fresh.length > 0
+      ? fresh.reduce((a, b) => (a.rttMs <= b.rttMs ? a : b))
+      : null;
+
+  if (
+    prevBest &&
+    Math.abs(next.offsetMs - prevBest.offsetMs) >
+      Math.max(next.rttMs, prevBest.rttMs, BUZZER_CONSTRAINTS.SERVER_PING_DRIFT_RESET_MS)
+  ) {
+    return { samples: [next], best: next };
+  }
+
+  const combined = [...fresh, next].slice(-BUZZER_CONSTRAINTS.SERVER_PING_MAX_SAMPLES);
+  const best = combined.reduce((a, b) => (a.rttMs <= b.rttMs ? a : b));
+  return { samples: combined, best };
+}
+
+/**
+ * Computes the fair timestamp used to order and display a buzz.
+ * When clock-synced, trusts the client's server-adjusted tap time clamped safely against
+ * Firestore's authoritative receipt time so slow Wi-Fi/LTE isn't penalized and clocks can't be spoofed.
+ */
+export function computeEffectiveBuzzTime(
+  buzzedAtMs: number,
+  serverTimeMs: number | null,
+  clockSynced: boolean
+): number {
+  if (serverTimeMs === null) return buzzedAtMs;
+  if (!clockSynced) return serverTimeMs;
+  const minAllowed = serverTimeMs - BUZZER_CONSTRAINTS.MAX_BUZZ_LAG_ADJUST_MS;
+  const maxAllowed = serverTimeMs + BUZZER_CONSTRAINTS.MAX_BUZZ_FUTURE_SKEW_MS;
+  return Math.min(Math.max(buzzedAtMs, minAllowed), maxAllowed);
 }
 
 /** Formats exact hour:minute:second.millisecond in the local timezone. */
@@ -209,6 +284,7 @@ export interface HostRoomSyncPayload {
   isDailyDouble: boolean;
   awaitingWager: boolean;
   answerRevealed: boolean;
+  qrOpen: boolean;
   teams: Team[];
 }
 
@@ -231,6 +307,8 @@ export async function syncHostBuzzerRoom(
     isDailyDouble: Boolean(payload.isDailyDouble),
     awaitingWager: Boolean(payload.awaitingWager),
     answerRevealed: Boolean(payload.answerRevealed),
+    qrOpen: Boolean(payload.qrOpen),
+    expiresAtMs: Date.now() + BUZZER_CONSTRAINTS.ROOM_TTL_MS,
     teams: sanitizeRoomTeams(payload.teams),
     updatedAt: serverTimestamp(),
   };
@@ -268,6 +346,8 @@ export function subscribeBuzzerRoom(
         isDailyDouble: Boolean(d.isDailyDouble),
         awaitingWager: Boolean(d.awaitingWager),
         answerRevealed: Boolean(d.answerRevealed),
+        qrOpen: Boolean(d.qrOpen),
+        expiresAtMs: typeof d.expiresAtMs === 'number' ? d.expiresAtMs : 0,
         teams: Array.isArray(d.teams) ? (d.teams as BuzzerRoomTeam[]) : [],
       });
     },
@@ -323,6 +403,12 @@ export function subscribeTileBuzzes(
       const items: BuzzEntry[] = snap.docs.map((docSnap) => {
         const d = docSnap.data();
         const createdAt = d.createdAt instanceof Timestamp ? d.createdAt.toMillis() : null;
+        const buzzedAtMs = typeof d.buzzedAtMs === 'number' ? d.buzzedAtMs : Date.now();
+        const clockSynced = d.clockSynced === true;
+        const pingRttMs =
+          typeof d.pingRttMs === 'number' && Number.isFinite(d.pingRttMs)
+            ? Math.max(0, Math.min(BUZZER_CONSTRAINTS.MAX_PING_RTT_MS, Math.round(d.pingRttMs)))
+            : null;
         return {
           id: docSnap.id,
           tileEpoch: typeof d.tileEpoch === 'number' ? d.tileEpoch : tileEpoch,
@@ -331,16 +417,22 @@ export function subscribeTileBuzzes(
           teamId: typeof d.teamId === 'string' ? d.teamId : '',
           teamName: typeof d.teamName === 'string' ? d.teamName : 'Team',
           teamEmoji: typeof d.teamEmoji === 'string' ? d.teamEmoji : '🎯',
-          buzzedAtMs: typeof d.buzzedAtMs === 'number' ? d.buzzedAtMs : Date.now(),
+          buzzedAtMs,
           serverTimeMs: createdAt,
+          effectiveTimeMs: computeEffectiveBuzzTime(buzzedAtMs, createdAt, clockSynced),
+          clockSynced,
+          pingRttMs,
         };
       });
-      // Sort primarily by authoritative server timestamp to eliminate phone clock skew;
-      // fall back to client press timestamp while a pending local write confirms.
+      // Sort primarily by fair server-adjusted effective timestamp (eliminates both phone clock skew
+      // and unequal Wi-Fi/cellular latency while bounding clock spoofing against server receipt time).
       items.sort((a, b) => {
-        const ta = a.serverTimeMs ?? a.buzzedAtMs;
-        const tb = b.serverTimeMs ?? b.buzzedAtMs;
-        if (ta !== tb) return ta - tb;
+        if (a.effectiveTimeMs !== b.effectiveTimeMs) {
+          return a.effectiveTimeMs - b.effectiveTimeMs;
+        }
+        const sa = a.serverTimeMs ?? a.buzzedAtMs;
+        const sb = b.serverTimeMs ?? b.buzzedAtMs;
+        if (sa !== sb) return sa - sb;
         return a.buzzedAtMs - b.buzzedAtMs;
       });
       onBuzzes(items);
@@ -365,12 +457,15 @@ export function subscribeRoomClaims(
       const map: Record<string, PlayerClaim> = {};
       for (const docSnap of snap.docs) {
         const d = docSnap.data();
+        const updatedAtMs = d.updatedAt instanceof Timestamp ? d.updatedAt.toMillis() : null;
         map[docSnap.id] = {
           playerKey: docSnap.id,
           active: Boolean(d.active),
           sessionId: typeof d.sessionId === 'string' ? d.sessionId : '',
           playerName: typeof d.playerName === 'string' ? d.playerName : '',
           teamId: typeof d.teamId === 'string' ? d.teamId : '',
+          lastSeenMs: typeof d.lastSeenMs === 'number' ? d.lastSeenMs : updatedAtMs ?? 0,
+          updatedAtMs,
         };
       }
       onClaims(map);
@@ -383,7 +478,8 @@ export function subscribeRoomClaims(
 }
 
 /**
- * Atomically claims a player slot for this device so two guests cannot select the same player.
+ * Atomically claims a player slot for this device so two guests cannot actively hold the same player.
+ * Automatically allows taking over a slot if the previous device disconnected (stale > 45s).
  * Throws Error('TAKEN') if another active device currently holds this player.
  */
 export async function claimPlayerSlot(
@@ -397,12 +493,15 @@ export async function claimPlayerSlot(
   const safeTeamId = teamId.slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_ID_LEN);
   const safeKey = playerKey.slice(0, GAME_CONSTRAINTS.MAX_ID_LEN);
   const claimRef = doc(db, 'rooms', roomId, 'claims', safeKey);
+  const nowMs = Date.now();
 
   await runTransaction(db, async (tx) => {
     const snap = await tx.get(claimRef);
     if (snap.exists()) {
       const data = snap.data();
-      if (data.active === true && data.sessionId !== sessionId) {
+      const updatedMs = data.updatedAt instanceof Timestamp ? data.updatedAt.toMillis() : 0;
+      const isStale = updatedMs > 0 && nowMs - updatedMs > BUZZER_CONSTRAINTS.CLAIM_STALE_MS;
+      if (data.active === true && data.sessionId !== sessionId && !isStale) {
         throw new Error('TAKEN');
       }
     }
@@ -411,9 +510,88 @@ export async function claimPlayerSlot(
       sessionId: sessionId.slice(0, 64),
       playerName: safeName,
       teamId: safeTeamId,
+      lastSeenMs: nowMs,
       updatedAt: serverTimestamp(),
     });
   });
+}
+
+export async function heartbeatPlayerClaim(
+  roomId: string,
+  playerKey: string,
+  teamId: string,
+  playerName: string,
+  sessionId: string
+): Promise<void> {
+  const safeName = sanitizePlayerName(playerName);
+  const safeTeamId = teamId.slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_ID_LEN);
+  const safeKey = playerKey.slice(0, GAME_CONSTRAINTS.MAX_ID_LEN);
+  const claimRef = doc(db, 'rooms', roomId, 'claims', safeKey);
+  try {
+    await updateDoc(claimRef, {
+      active: true,
+      sessionId: sessionId.slice(0, 64),
+      playerName: safeName || 'Player',
+      teamId: safeTeamId,
+      lastSeenMs: Date.now(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Ignore transient errors or released claims
+  }
+}
+
+/**
+ * Piggybacks an NTP-style clock-offset ping onto the player's claim heartbeat write:
+ * writes serverTimestamp(), measures monotonic write RTT, then reads the committed server
+ * timestamp from the server (bypassing cache) to calculate offset = serverMs - (t0 + rtt/2).
+ */
+export async function measureServerClockOffset(
+  roomId: string,
+  playerKey: string,
+  teamId: string,
+  playerName: string,
+  sessionId: string
+): Promise<ClockSyncSample | null> {
+  const safeName = sanitizePlayerName(playerName);
+  const safeTeamId = teamId.slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_ID_LEN);
+  const safeKey = playerKey.slice(0, GAME_CONSTRAINTS.MAX_ID_LEN);
+  const claimRef = doc(db, 'rooms', roomId, 'claims', safeKey);
+
+  try {
+    const t0Wall = Date.now();
+    const t0Perf = typeof performance !== 'undefined' ? performance.now() : t0Wall;
+
+    await updateDoc(claimRef, {
+      active: true,
+      sessionId: sessionId.slice(0, 64),
+      playerName: safeName || 'Player',
+      teamId: safeTeamId,
+      lastSeenMs: t0Wall,
+      updatedAt: serverTimestamp(),
+    });
+
+    const t1Perf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const rttMs = Math.max(0, Math.round(t1Perf - t0Perf));
+    if (rttMs > BUZZER_CONSTRAINTS.MAX_PING_RTT_MS) return null;
+
+    const snap = await getDocFromServer(claimRef);
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    if (!(data.updatedAt instanceof Timestamp)) return null;
+
+    const serverMs = data.updatedAt.toMillis();
+    const midpointWallMs = t0Wall + rttMs / 2;
+    const offsetMs = Math.round(serverMs - midpointWallMs);
+
+    return {
+      offsetMs,
+      rttMs,
+      takenAtMs: Date.now(),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function releasePlayerSlot(
@@ -433,6 +611,27 @@ export async function releasePlayerSlot(
       sessionId: sessionId.slice(0, 64),
       playerName: safeName || 'Player',
       teamId: safeTeamId,
+      lastSeenMs: Date.now(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Ignore if already released or missing
+  }
+}
+
+export async function hostReleasePlayerClaim(
+  roomId: string,
+  claim: PlayerClaim
+): Promise<void> {
+  const safeKey = claim.playerKey.slice(0, GAME_CONSTRAINTS.MAX_ID_LEN);
+  const claimRef = doc(db, 'rooms', roomId, 'claims', safeKey);
+  try {
+    await updateDoc(claimRef, {
+      active: false,
+      sessionId: claim.sessionId.slice(0, 64) || 'host_release',
+      playerName: sanitizePlayerName(claim.playerName) || 'Player',
+      teamId: (claim.teamId || 'team').slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_ID_LEN),
+      lastSeenMs: Date.now(),
       updatedAt: serverTimestamp(),
     });
   } catch {
@@ -476,6 +675,8 @@ export interface SubmitBuzzInput {
   teamName: string;
   teamEmoji: string;
   buzzedAtMs: number;
+  clockSynced: boolean;
+  pingRttMs: number | null;
 }
 
 export async function submitBuzz(roomId: string, input: SubmitBuzzInput): Promise<void> {
@@ -484,18 +685,26 @@ export async function submitBuzz(roomId: string, input: SubmitBuzzInput): Promis
   const buzzId = `${epochInt}_${playerKey}`;
   const path = `rooms/${roomId}/buzzes/${buzzId}`;
   const safeName = sanitizePlayerName(input.playerName) || 'Player';
+  const payload: Record<string, unknown> = {
+    tileEpoch: epochInt,
+    playerKey,
+    playerName: safeName,
+    teamId: input.teamId.slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_ID_LEN) || 'team',
+    teamName: input.teamName.trim().slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_NAME_LEN) || 'Team',
+    teamEmoji: input.teamEmoji.slice(0, BUZZER_CONSTRAINTS.MAX_EMOJI_LEN) || '🎯',
+    buzzedAtMs: Math.round(input.buzzedAtMs),
+    clockSynced: Boolean(input.clockSynced),
+    createdAt: serverTimestamp(),
+  };
+  if (input.pingRttMs !== null && Number.isFinite(input.pingRttMs)) {
+    payload.pingRttMs = Math.max(
+      0,
+      Math.min(BUZZER_CONSTRAINTS.MAX_PING_RTT_MS, Math.round(input.pingRttMs))
+    );
+  }
 
   try {
-    await setDoc(doc(db, 'rooms', roomId, 'buzzes', buzzId), {
-      tileEpoch: epochInt,
-      playerKey,
-      playerName: safeName,
-      teamId: input.teamId.slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_ID_LEN) || 'team',
-      teamName: input.teamName.trim().slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_NAME_LEN) || 'Team',
-      teamEmoji: input.teamEmoji.slice(0, BUZZER_CONSTRAINTS.MAX_EMOJI_LEN) || '🎯',
-      buzzedAtMs: Math.round(input.buzzedAtMs),
-      createdAt: serverTimestamp(),
-    });
+    await setDoc(doc(db, 'rooms', roomId, 'buzzes', buzzId), payload);
   } catch (error) {
     // Duplicate buzz on same tile is rejected cleanly by security rules — ignore gracefully.
     const msg = error instanceof Error ? error.message : String(error);
@@ -578,4 +787,48 @@ export function subscribeRoomReactions(
       onError?.(error);
     }
   );
+}
+
+async function deleteSubcollectionDocs(roomId: string, subName: string): Promise<void> {
+  try {
+    let hasMore = true;
+    while (hasMore) {
+      const snap = await getDocs(query(collection(db, 'rooms', roomId, subName), limit(250)));
+      if (snap.empty) {
+        hasMore = false;
+        break;
+      }
+      const batch = writeBatch(db);
+      snap.docs.forEach((docSnap) => batch.delete(docSnap.ref));
+      await batch.commit();
+      hasMore = snap.size >= 250;
+    }
+  } catch {
+    // Non-fatal cleanup error
+  }
+}
+
+/** Deletes temporary buzzes and reactions (e.g. when resetting a board or starting a fresh round). */
+export async function cleanupRoomTransientData(roomId: string): Promise<void> {
+  await Promise.all([
+    deleteSubcollectionDocs(roomId, 'buzzes'),
+    deleteSubcollectionDocs(roomId, 'reactions'),
+  ]);
+}
+
+/** Deletes all temporary room subcollections and optionally the room doc itself (for >24h cleanup). */
+export async function cleanupFullRoomData(roomId: string, deleteRoomDoc = false): Promise<void> {
+  await Promise.all([
+    deleteSubcollectionDocs(roomId, 'players'),
+    deleteSubcollectionDocs(roomId, 'claims'),
+    deleteSubcollectionDocs(roomId, 'buzzes'),
+    deleteSubcollectionDocs(roomId, 'reactions'),
+  ]);
+  if (deleteRoomDoc) {
+    try {
+      await deleteDoc(doc(db, 'rooms', roomId));
+    } catch {
+      // Non-fatal
+    }
+  }
 }

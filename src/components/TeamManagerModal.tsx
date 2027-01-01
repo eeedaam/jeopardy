@@ -1,11 +1,12 @@
 import { useState } from 'react';
-import { Plus, Trash2, UserPlus, X } from 'lucide-react';
-import { ANIMAL_EMOJIS, BUZZER_CONSTRAINTS, type Team } from '../types/game';
-import { validatePlayerName } from '../lib/buzzerService';
+import { Plus, Trash2, Unlock, UserPlus, X } from 'lucide-react';
+import { ANIMAL_EMOJIS, BUZZER_CONSTRAINTS, type PlayerClaim, type Team } from '../types/game';
+import { isClaimCurrentlyActive, toSafePlayerKey, validatePlayerName } from '../lib/buzzerService';
 
 interface TeamManagerModalProps {
   open: boolean;
   teams: Team[];
+  claims: Record<string, PlayerClaim>;
   onClose: () => void;
   onAddTeam: () => void;
   onRemoveTeam: (teamId: string) => void;
@@ -13,12 +14,15 @@ interface TeamManagerModalProps {
   onSetTeamEmoji: (teamId: string, emoji: string) => void;
   onAddPlayer: (teamId: string, playerName: string) => void;
   onRenamePlayer: (teamId: string, playerIdx: number, name: string) => void;
+  onMovePlayer: (fromTeamId: string, playerIdx: number, toTeamId: string) => void;
   onRemovePlayer: (teamId: string, playerIdx: number) => void;
+  onUnlockPlayerClaim: (claim: PlayerClaim) => void;
 }
 
 export function TeamManagerModal({
   open,
   teams,
+  claims,
   onClose,
   onAddTeam,
   onRemoveTeam,
@@ -26,7 +30,9 @@ export function TeamManagerModal({
   onSetTeamEmoji,
   onAddPlayer,
   onRenamePlayer,
+  onMovePlayer,
   onRemovePlayer,
+  onUnlockPlayerClaim,
 }: TeamManagerModalProps) {
   const [emojiPickerTeamId, setEmojiPickerTeamId] = useState<string | null>(null);
   const [playerDrafts, setPlayerDrafts] = useState<Record<string, string>>({});
@@ -210,34 +216,69 @@ export function TeamManagerModal({
                   <div className="pt-2 border-t border-stage-700/60 space-y-2">
                     {team.players.length > 0 && (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        {team.players.map((player, pIdx) => (
-                          <div
-                            key={`${team.id}-p-${pIdx}`}
-                            className="flex items-center gap-1.5 bg-stage-850 border border-stage-700/80 rounded-lg px-2.5 py-1.5"
-                          >
-                            <input
-                              type="text"
-                              maxLength={BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN}
-                              value={player}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                if (val.length <= BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN) {
-                                  onRenamePlayer(team.id, pIdx, val);
-                                }
-                              }}
-                              aria-label={`Player ${pIdx + 1} on ${team.name}`}
-                              className="flex-1 min-w-0 bg-transparent text-xs font-medium text-slate-100 focus:outline-none"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => onRemovePlayer(team.id, pIdx)}
-                              aria-label={`Remove ${player}`}
-                              className="p-1 text-slate-400 hover:text-rose-300 transition-colors cursor-pointer"
+                        {team.players.map((player, pIdx) => {
+                          const pKey = toSafePlayerKey(team.id, player);
+                          const claim = claims[pKey];
+                          const isLocked = isClaimCurrentlyActive(claim);
+                          return (
+                            <div
+                              key={`${team.id}-p-${pIdx}`}
+                              className="flex items-center gap-1.5 bg-stage-850 border border-stage-700/80 rounded-lg px-2.5 py-1.5"
                             >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        ))}
+                              <input
+                                type="text"
+                                maxLength={BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN}
+                                value={player}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  if (val.length <= BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN) {
+                                    onRenamePlayer(team.id, pIdx, val);
+                                  }
+                                }}
+                                aria-label={`Player ${pIdx + 1} on ${team.name}`}
+                                className="flex-1 min-w-0 bg-transparent text-xs font-medium text-slate-100 focus:outline-none"
+                              />
+                              {teams.length > 1 && (
+                                <select
+                                  value={team.id}
+                                  onChange={(e) => {
+                                    if (e.target.value !== team.id) {
+                                      onMovePlayer(team.id, pIdx, e.target.value);
+                                    }
+                                  }}
+                                  title={`Move ${player} to another team`}
+                                  aria-label={`Move ${player} to team`}
+                                  className="max-w-[96px] bg-stage-900 border border-stage-700 rounded px-1.5 py-0.5 text-[11px] text-slate-300 focus:outline-none focus:border-gold-500 cursor-pointer shrink-0"
+                                >
+                                  {teams.map((targetTeam) => (
+                                    <option key={targetTeam.id} value={targetTeam.id}>
+                                      {targetTeam.emoji} {targetTeam.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                              {isLocked && claim && (
+                                <button
+                                  type="button"
+                                  onClick={() => onUnlockPlayerClaim(claim)}
+                                  title={`${player} is connected — click to free this name`}
+                                  aria-label={`Unlock ${player}`}
+                                  className="p-1 text-emerald-400 hover:text-amber-300 transition-colors cursor-pointer shrink-0"
+                                >
+                                  <Unlock className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => onRemovePlayer(team.id, pIdx)}
+                                aria-label={`Remove ${player}`}
+                                className="p-1 text-slate-400 hover:text-rose-300 transition-colors cursor-pointer shrink-0"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
 

@@ -80,7 +80,7 @@ export function HostMenuModal({
             className="w-full inline-flex items-center gap-2.5 px-4 py-2.5 rounded-lg bg-stage-800 border border-stage-700 text-sm font-semibold text-white hover:bg-stage-700 transition-colors cursor-pointer"
           >
             <Edit3 className="w-4 h-4 text-gold-400" />
-            {canEditDirect ? 'Edit Game (Keep Progress)' : 'Duplicate & Edit Copy'}
+            {canEditDirect ? 'Edit Game (Keep Progress)' : 'Sign in to Edit Copy'}
           </button>
           <button
             type="button"

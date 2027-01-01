@@ -103,8 +103,23 @@ export const BUZZER_CONSTRAINTS = {
   MAX_EMOJI_LEN: 16,
   MAX_TILE_KEY_LEN: 32,
   MAX_EPOCH: 1000000,
-  MAX_REACTIONS_BURST: 10,
+  REACTION_MIN_INTERVAL_MS: 1000,
+  REACTION_WINDOW_MS: 20000,
+  REACTION_BURST_LIMIT: 10,
   REACTION_COOLDOWN_MS: 5000,
+  REACTION_TOTAL_LIMIT: 100,
+  CLAIM_HEARTBEAT_MS: 20000,
+  CLAIM_STALE_MS: 45000,
+  SERVER_PING_INTERVAL_MS: 3 * 60 * 1000,
+  SERVER_PING_FAST_RETRY_MS: 1500,
+  SERVER_PING_GOOD_RTT_MS: 350,
+  SERVER_PING_MAX_SAMPLES: 4,
+  SERVER_PING_SAMPLE_MAX_AGE_MS: 10 * 60 * 1000,
+  SERVER_PING_DRIFT_RESET_MS: 500,
+  MAX_BUZZ_LAG_ADJUST_MS: 1500,
+  MAX_BUZZ_FUTURE_SKEW_MS: 150,
+  MAX_PING_RTT_MS: 60000,
+  ROOM_TTL_MS: 24 * 60 * 60 * 1000,
 } as const;
 
 export type ReactionType = 'thumbs_up' | 'heart' | 'laugh' | 'cry';
@@ -145,6 +160,8 @@ export interface BuzzerRoomState {
   isDailyDouble: boolean;
   awaitingWager: boolean;
   answerRevealed: boolean;
+  qrOpen: boolean;
+  expiresAtMs: number;
   teams: BuzzerRoomTeam[];
 }
 
@@ -160,6 +177,8 @@ export interface PlayerClaim {
   sessionId: string;
   playerName: string;
   teamId: string;
+  lastSeenMs: number;
+  updatedAtMs: number | null;
 }
 
 export interface BuzzEntry {
@@ -172,6 +191,9 @@ export interface BuzzEntry {
   teamEmoji: string;
   buzzedAtMs: number;
   serverTimeMs: number | null;
+  effectiveTimeMs: number;
+  clockSynced: boolean;
+  pingRttMs: number | null;
 }
 
 export type AppViewMode = 'BUILDER' | 'PLAY' | 'BUZZER';

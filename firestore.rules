@@ -96,15 +96,15 @@ service cloud.firestore {
           'hostId', 'title', 'activeTileKey', 'activeTileEpoch',
           'activeCategory', 'activeQuestion', 'activePoints',
           'isDailyDouble', 'awaitingWager', 'answerRevealed',
-          'teams', 'updatedAt'
+          'qrOpen', 'expiresAtMs', 'teams', 'updatedAt'
         ])
         && data.keys().hasOnly([
           'hostId', 'title', 'activeTileKey', 'activeTileEpoch',
           'activeCategory', 'activeQuestion', 'activePoints',
           'isDailyDouble', 'awaitingWager', 'answerRevealed',
-          'teams', 'updatedAt'
+          'qrOpen', 'expiresAtMs', 'teams', 'updatedAt'
         ])
-        && data.hostId is string && data.hostId.size() <= 128
+        && data.hostId is string && isValidId(data.hostId)
         && data.title is string && data.title.size() <= 120
         && data.activeTileKey is string && data.activeTileKey.size() <= 32
         && data.activeTileEpoch is number && data.activeTileEpoch >= 0 && data.activeTileEpoch <= 1000000
@@ -114,6 +114,8 @@ service cloud.firestore {
         && data.isDailyDouble is bool
         && data.awaitingWager is bool
         && data.answerRevealed is bool
+        && data.qrOpen is bool
+        && data.expiresAtMs is number && data.expiresAtMs >= 0 && data.expiresAtMs <= 9999999999999
         && data.teams is list && data.teams.size() <= 10
         && (data.teams.size() == 0 || isValidRoomTeam(data.teams[0]))
         && data.updatedAt is timestamp;
@@ -128,12 +130,13 @@ service cloud.firestore {
     }
 
     function isValidPlayerClaim(data) {
-      return data.keys().hasAll(['active', 'sessionId', 'playerName', 'teamId', 'updatedAt'])
-        && data.keys().hasOnly(['active', 'sessionId', 'playerName', 'teamId', 'updatedAt'])
+      return data.keys().hasAll(['active', 'sessionId', 'playerName', 'teamId', 'lastSeenMs', 'updatedAt'])
+        && data.keys().hasOnly(['active', 'sessionId', 'playerName', 'teamId', 'lastSeenMs', 'updatedAt'])
         && data.active is bool
         && data.sessionId is string && data.sessionId.size() >= 6 && data.sessionId.size() <= 64
         && isValidPlayerName(data.playerName)
         && data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 80
+        && data.lastSeenMs is number && data.lastSeenMs >= 0 && data.lastSeenMs <= 9999999999999
         && data.updatedAt is timestamp;
     }
 
@@ -144,7 +147,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'tileEpoch', 'playerKey', 'playerName', 'teamId',
-          'teamName', 'teamEmoji', 'buzzedAtMs', 'createdAt'
+          'teamName', 'teamEmoji', 'buzzedAtMs', 'createdAt',
+          'clockSynced', 'pingRttMs'
         ])
         && data.tileEpoch is number && data.tileEpoch >= 0 && data.tileEpoch <= 1000000
         && data.playerKey is string && data.playerKey.size() >= 1 && data.playerKey.size() <= 128
@@ -153,6 +157,8 @@ service cloud.firestore {
         && data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 60
         && data.teamEmoji is string && data.teamEmoji.size() >= 1 && data.teamEmoji.size() <= 16
         && data.buzzedAtMs is number && data.buzzedAtMs >= 0 && data.buzzedAtMs <= 9999999999999
+        && (!('clockSynced' in data) || data.clockSynced is bool)
+        && (!('pingRttMs' in data) || (data.pingRttMs is number && data.pingRttMs >= 0 && data.pingRttMs <= 60000))
         && data.createdAt is timestamp;
     }
 
@@ -211,28 +217,29 @@ service cloud.firestore {
       // Never allow enumerating active buzzer rooms.
       allow list: if false;
 
-      // Host initializes the ephemeral buzzer room. If signed in, hostId must match auth.uid; otherwise empty string.
-      allow create: if isValidRoomId(roomId)
+      // Creating or updating a buzzer room strictly requires a signed-in host matching hostId.
+      // This completely eliminates anonymous room hijacking.
+      allow create: if isSignedIn()
+        && isValidRoomId(roomId)
         && isValidBuzzerRoom(incoming())
-        && incoming().updatedAt == request.time
-        && ((isSignedIn() && incoming().hostId == request.auth.uid)
-          || (!isSignedIn() && incoming().hostId == ''));
+        && incoming().hostId == request.auth.uid
+        && incoming().updatedAt == request.time;
 
-      // Host updates active clue & team roster. If room was created by a signed-in host, enforce matching UID.
-      allow update: if isValidRoomId(roomId)
+      allow update: if isSignedIn()
+        && isValidRoomId(roomId)
         && isValidBuzzerRoom(incoming())
+        && existing().hostId == request.auth.uid
         && incoming().hostId == existing().hostId
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'title', 'activeTileKey', 'activeTileEpoch', 'activeCategory',
           'activeQuestion', 'activePoints', 'isDailyDouble', 'awaitingWager',
-          'answerRevealed', 'teams', 'updatedAt'
-        ])
-        && (existing().hostId == '' || (isSignedIn() && existing().hostId == request.auth.uid));
+          'answerRevealed', 'qrOpen', 'expiresAtMs', 'teams', 'updatedAt'
+        ]);
 
-      // Only the owning host can delete a room; anonymous rooms are not deletable by arbitrary clients.
-      allow delete: if isValidRoomId(roomId)
-        && isSignedIn()
+      // Only the owning host can delete a room.
+      allow delete: if isSignedIn()
+        && isValidRoomId(roomId)
         && existing().hostId == request.auth.uid;
 
       match /players/{playerId} {
@@ -247,11 +254,17 @@ service cloud.firestore {
           && isValidRoomPlayer(incoming())
           && incoming().createdAt == request.time;
 
-        allow update, delete: if false;
+        allow update: if false;
+
+        // Only the owning host may delete old join records during 24h/reset cleanup.
+        allow delete: if isSignedIn()
+          && isValidRoomId(roomId)
+          && isValidId(playerId)
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid;
       }
 
       match /claims/{playerKey} {
-        // Guests read claim docs to see which player slots are already taken.
+        // Guests and host read claim docs to see which player slots are actively held.
         allow get, list: if isValidRoomId(roomId)
           && exists(/databases/$(database)/documents/rooms/$(roomId));
 
@@ -263,19 +276,29 @@ service cloud.firestore {
           && incoming().active == true
           && incoming().updatedAt == request.time;
 
-        // Only allow releasing your own active claim, or claiming a currently inactive slot.
+        // Allow:
+        // 1) Re-claiming an inactive slot
+        // 2) Re-claiming a disconnected/stale slot (no heartbeat for > 45s)
+        // 3) Updating/releasing your own active claim (heartbeat or Switch)
+        // 4) Owning host releasing any claim slot
         allow update: if isValidRoomId(roomId)
           && isValidId(playerKey)
           && exists(/databases/$(database)/documents/rooms/$(roomId))
           && isValidPlayerClaim(incoming())
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'sessionId', 'playerName', 'teamId', 'updatedAt'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'sessionId', 'playerName', 'teamId', 'lastSeenMs', 'updatedAt'])
           && (
             (existing().active == false && incoming().active == true)
+            || (existing().active == true && incoming().active == true && request.time.toMillis() - existing().updatedAt.toMillis() > 45000)
             || (existing().active == true && incoming().sessionId == existing().sessionId)
+            || (isSignedIn() && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid && incoming().active == false)
           );
 
-        allow delete: if false;
+        // Only the owning host may delete old claim records during 24h/reset cleanup.
+        allow delete: if isSignedIn()
+          && isValidRoomId(roomId)
+          && isValidId(playerKey)
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid;
       }
 
       match /buzzes/{buzzId} {
@@ -294,7 +317,13 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/rooms/$(roomId)).data.activeTileKey != ''
           && get(/databases/$(database)/documents/rooms/$(roomId)).data.awaitingWager == false;
 
-        allow update, delete: if false;
+        allow update: if false;
+
+        // Only the owning host may delete old buzzes during 24h/reset cleanup.
+        allow delete: if isSignedIn()
+          && isValidRoomId(roomId)
+          && isValidId(buzzId)
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid;
       }
 
       match /reactions/{reactionId} {
@@ -302,14 +331,21 @@ service cloud.firestore {
         allow get, list: if isValidRoomId(roomId)
           && exists(/databases/$(database)/documents/rooms/$(roomId));
 
-        // Guests can send append-only allowlisted emoji reactions to an existing room.
+        // Guests can ONLY send allowlisted emoji reactions while the host's enlarged QR modal is open.
         allow create: if isValidRoomId(roomId)
           && isValidId(reactionId)
           && exists(/databases/$(database)/documents/rooms/$(roomId))
           && isValidRoomReaction(incoming())
-          && incoming().createdAt == request.time;
+          && incoming().createdAt == request.time
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.qrOpen == true;
 
-        allow update, delete: if false;
+        allow update: if false;
+
+        // Only the owning host may delete old reactions during 24h/reset cleanup.
+        allow delete: if isSignedIn()
+          && isValidRoomId(roomId)
+          && isValidId(reactionId)
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid;
       }
     }
   }

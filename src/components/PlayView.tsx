@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Check,
   Maximize2,
@@ -6,6 +6,7 @@ import {
   Minimize2,
   Minus,
   Plus,
+  QrCode,
   RotateCcw,
   Split,
   Timer,
@@ -19,7 +20,6 @@ import {
   ANIMAL_EMOJIS,
   type BuzzEntry,
   type JeopardyGame,
-  type RoomReaction,
   type Team,
   type TileAwardMap,
 } from '../types/game';
@@ -53,10 +53,10 @@ interface PlayViewProps {
   teams: Team[];
   usedTiles: Set<string>;
   tileAwards: TileAwardMap;
+  tileWagers: Record<string, number>;
   soundEnabled: boolean;
   buzzerUrl: string;
   activeBuzzes: BuzzEntry[];
-  reactions: RoomReaction[];
   isModalOpen: boolean;
   onOpenHostMenu: () => void;
   onOpenTeamManager: () => void;
@@ -66,6 +66,7 @@ interface PlayViewProps {
   onClearBuzzes: () => void;
   onActiveClueSync: (info: ActiveClueSyncInfo | null) => void;
   onMarkTileUsed: (key: string) => void;
+  onSetTileWager: (key: string, wager: number) => void;
   onToggleTileRestore: (key: string) => void;
   onSetTeamCount: (count: number) => void;
   onRenameTeam: (teamId: string, name: string) => void;
@@ -85,10 +86,10 @@ export function PlayView({
   teams,
   usedTiles,
   tileAwards,
+  tileWagers,
   soundEnabled,
   buzzerUrl,
   activeBuzzes,
-  reactions,
   isModalOpen,
   onOpenHostMenu,
   onOpenTeamManager,
@@ -98,6 +99,7 @@ export function PlayView({
   onClearBuzzes,
   onActiveClueSync,
   onMarkTileUsed,
+  onSetTileWager,
   onToggleTileRestore,
   onSetTeamCount,
   onRenameTeam,
@@ -120,7 +122,6 @@ export function PlayView({
   const [manualScoreDraft, setManualScoreDraft] = useState('');
   const [quickEmojiTeamId, setQuickEmojiTeamId] = useState<string | null>(null);
   const [focusedTile, setFocusedTile] = useState<{ col: number; row: number } | null>(null);
-  const [tileWagers, setTileWagers] = useState<Record<string, number>>({});
 
   // Split points state for active tile
   const [splitMode, setSplitMode] = useState(false);
@@ -202,7 +203,8 @@ export function PlayView({
     });
   }, [revealSignal]);
 
-  // External keyboard signal: ESC closes clue overlay & clears tile
+  // External keyboard signal: ESC closes clue overlay & marks tile played
+  // EXCEPT if still on Daily Double wager screen (accidental ESC leaves it unplayed!)
   useEffect(() => {
     if (closeSignal === 0) return;
     setActiveClue((curr) => {
@@ -210,7 +212,9 @@ export function PlayView({
       setTimerRunning(false);
       setSplitMode(false);
       setSplitSelectedIds([]);
-      onMarkTileUsed(`${curr.col}-${curr.row}`);
+      if (!curr.awaitingWager) {
+        onMarkTileUsed(`${curr.col}-${curr.row}`);
+      }
       return null;
     });
   }, [closeSignal, onMarkTileUsed]);
@@ -252,13 +256,6 @@ export function PlayView({
     playSound(shouldAwaitWager ? 'dd' : 'select', soundEnabled);
   };
 
-  // Clear saved Daily Double wagers when board resets completely
-  useEffect(() => {
-    if (usedTiles.size === 0 && Object.keys(tileWagers).length > 0) {
-      setTileWagers({});
-    }
-  }, [usedTiles.size, tileWagers]);
-
   // Arrow key + Enter navigation for Host keyboard control on the game board
   useEffect(() => {
     if (activeClue || isModalOpen || quickEmojiTeamId) return;
@@ -290,7 +287,7 @@ export function PlayView({
     const parsed = Math.max(0, Math.round(Number(wagerDraft) || 0));
     setActiveClue((curr) => {
       if (!curr) return null;
-      setTileWagers((prev) => ({ ...prev, [`${curr.col}-${curr.row}`]: parsed }));
+      onSetTileWager(`${curr.col}-${curr.row}`, parsed);
       return { ...curr, wager: parsed, awaitingWager: false };
     });
   };
@@ -300,7 +297,9 @@ export function PlayView({
     setTimerRunning(false);
     setSplitMode(false);
     setSplitSelectedIds([]);
-    onMarkTileUsed(`${activeClue.col}-${activeClue.row}`);
+    if (!activeClue.awaitingWager) {
+      onMarkTileUsed(`${activeClue.col}-${activeClue.row}`);
+    }
     setActiveClue(null);
   };
 
@@ -375,17 +374,19 @@ export function PlayView({
             <Menu className="w-4 h-4" />
             <span className="hidden sm:inline">Menu</span>
           </button>
-          {buzzerUrl && (
-            <button
-              type="button"
-              onClick={onOpenBuzzerQr}
-              aria-label="Enlarge buzzer QR code"
-              title="Click to enlarge buzzer QR code"
-              className="shrink-0 bg-white rounded-md p-1 flex items-center justify-center border border-gold-400/90 shadow-md hover:scale-105 transition-transform cursor-pointer"
-            >
+          <button
+            type="button"
+            onClick={onOpenBuzzerQr}
+            aria-label={buzzerUrl ? 'Enlarge buzzer QR code' : 'Open buzzer QR setup'}
+            title={buzzerUrl ? 'Click to enlarge buzzer QR code' : 'Sign in to host live buzzers'}
+            className="shrink-0 bg-white rounded-md p-1 flex items-center justify-center border border-gold-400/90 shadow-md hover:scale-105 transition-transform cursor-pointer w-10 h-10"
+          >
+            {buzzerUrl ? (
               <QRCodeSVG value={buzzerUrl} size={32} level="L" includeMargin={false} />
-            </button>
-          )}
+            ) : (
+              <QrCode className="w-6 h-6 text-stage-900" />
+            )}
+          </button>
         </div>
 
         <h1 className="font-display-board text-3xl sm:text-4xl font-black uppercase tracking-wide text-gold-400 truncate text-center flex-1">
@@ -604,7 +605,7 @@ export function PlayView({
                   {/* Live Buzzer Results: Fastest Player + up to 3 Runner-Ups */}
                   {activeBuzzes.length > 0 && (() => {
                     const winner = activeBuzzes[0];
-                    const winnerMs = winner.serverTimeMs ?? winner.buzzedAtMs;
+                    const winnerMs = winner.effectiveTimeMs;
                     const runners = activeBuzzes.slice(1, 4);
                     return (
                       <div className="w-full max-w-3xl mt-1 flex flex-col items-center gap-2 animate-clue-pop">
@@ -641,7 +642,7 @@ export function PlayView({
                         {runners.length > 0 && (
                           <div className="flex flex-wrap items-center justify-center gap-2 w-full">
                             {runners.map((entry, idx) => {
-                              const entryMs = entry.serverTimeMs ?? entry.buzzedAtMs;
+                              const entryMs = entry.effectiveTimeMs;
                               const diffMs = Math.max(0, entryMs - winnerMs);
                               return (
                                 <div
@@ -1103,30 +1104,6 @@ export function PlayView({
           </div>
         );
       })()}
-      {/* Live Floating Emoji Reactions Overlay */}
-      {reactions.length > 0 && (
-        <div
-          aria-hidden="true"
-          className="pointer-events-none fixed inset-0 z-40 overflow-hidden"
-        >
-          {reactions.map((rx) => (
-            <div
-              key={rx.id}
-              className="absolute bottom-20 -translate-x-1/2 flex flex-col items-center animate-reaction-float will-change-transform"
-              style={
-                {
-                  left: `${rx.leftPercent}%`,
-                  '--rx-drift': `${rx.driftPx}px`,
-                } as CSSProperties
-              }
-            >
-              <span className="text-5xl sm:text-6xl drop-shadow-[0_4px_12px_rgba(0,0,0,0.65)] select-none">
-                {rx.emoji}
-              </span>
-            </div>
-          ))}
-        </div>
-      )}
     </section>
   );
 }
