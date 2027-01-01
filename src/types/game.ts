@@ -90,4 +90,56 @@ export type TileAwardMap = Record<string, Record<string, number>>;
  */
 export type FinalJeopardyAwardMap = Record<string, number>;
 
-export type AppViewMode = 'BUILDER' | 'PLAY';
+export const BUZZER_CONSTRAINTS = {
+  MIN_ROOM_ID_LEN: 6,
+  MAX_ROOM_ID_LEN: 128,
+  MAX_TEAMS: 10,
+  MAX_PLAYERS_PER_TEAM: 30,
+  MAX_PLAYER_NAME_LEN: 50,
+  MAX_TEAM_NAME_LEN: 60,
+  MAX_TEAM_ID_LEN: 80,
+  MAX_EMOJI_LEN: 16,
+  MAX_TILE_KEY_LEN: 32,
+  MAX_EPOCH: 1000000,
+} as const;
+
+export interface BuzzerRoomTeam {
+  id: string;
+  name: string;
+  emoji: string;
+  players: string[];
+}
+
+export interface BuzzerRoomState {
+  hostId: string;
+  title: string;
+  activeTileKey: string;
+  activeTileEpoch: number;
+  activeCategory: string;
+  activeQuestion: string;
+  activePoints: number;
+  isDailyDouble: boolean;
+  awaitingWager: boolean;
+  answerRevealed: boolean;
+  teams: BuzzerRoomTeam[];
+}
+
+export interface RoomPlayerJoin {
+  id: string;
+  teamId: string;
+  playerName: string;
+}
+
+export interface BuzzEntry {
+  id: string;
+  tileEpoch: number;
+  playerKey: string;
+  playerName: string;
+  teamId: string;
+  teamName: string;
+  teamEmoji: string;
+  buzzedAtMs: number;
+  serverTimeMs: number | null;
+}
+
+export type AppViewMode = 'BUILDER' | 'PLAY' | 'BUZZER';

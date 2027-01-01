@@ -1,0 +1,340 @@
+import {
+  collection,
+  doc,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  where,
+} from 'firebase/firestore';
+import {
+  BUZZER_CONSTRAINTS,
+  GAME_CONSTRAINTS,
+  type BuzzEntry,
+  type BuzzerRoomState,
+  type BuzzerRoomTeam,
+  type RoomPlayerJoin,
+  type Team,
+} from '../types/game';
+import { db, handleFirestoreError, OperationType } from './firebase';
+
+const ROOM_SESSION_PREFIX = 'jeopardy_buzzer_room_';
+const ALPHABET = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export function generateRoomId(length = 10): string {
+  const bytes = new Uint8Array(length);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += ALPHABET[bytes[i] % ALPHABET.length];
+  }
+  return out;
+}
+
+export function getOrCreateSessionRoomId(scopeKey: string): string {
+  const storageKey = `${ROOM_SESSION_PREFIX}${scopeKey}`;
+  try {
+    const existing = window.sessionStorage.getItem(storageKey);
+    if (
+      existing &&
+      existing.length >= BUZZER_CONSTRAINTS.MIN_ROOM_ID_LEN &&
+      existing.length <= BUZZER_CONSTRAINTS.MAX_ROOM_ID_LEN &&
+      GAME_CONSTRAINTS.VALID_ID_REGEX.test(existing)
+    ) {
+      return existing;
+    }
+    const created = generateRoomId(10);
+    window.sessionStorage.setItem(storageKey, created);
+    return created;
+  } catch {
+    return generateRoomId(10);
+  }
+}
+
+export function buildBuzzerUrl(roomId: string): string {
+  return `${window.location.origin}/buzzer/${roomId}`;
+}
+
+export function isValidRoomId(roomId: string | null | undefined): roomId is string {
+  return Boolean(
+    roomId &&
+      roomId.length >= BUZZER_CONSTRAINTS.MIN_ROOM_ID_LEN &&
+      roomId.length <= BUZZER_CONSTRAINTS.MAX_ROOM_ID_LEN &&
+      GAME_CONSTRAINTS.VALID_ID_REGEX.test(roomId)
+  );
+}
+
+/** Formats exact hour:minute:second.millisecond in the local timezone. */
+export function formatBuzzTime(epochMs: number): string {
+  const d = new Date(epochMs);
+  let hours = d.getHours();
+  const suffix = hours >= 12 ? 'PM' : 'AM';
+  hours = hours % 12 || 12;
+  const mins = String(d.getMinutes()).padStart(2, '0');
+  const secs = String(d.getSeconds()).padStart(2, '0');
+  const ms = String(d.getMilliseconds()).padStart(3, '0');
+  return `${hours}:${mins}:${secs}.${ms} ${suffix}`;
+}
+
+/** Formats runner-up lag from the fastest buzzer in negative seconds (e.g. "-0.342s"). */
+export function formatBuzzLag(deltaMs: number): string {
+  const safeMs = Math.max(0, Math.round(deltaMs));
+  if (safeMs < 1000) {
+    return `-${(safeMs / 1000).toFixed(3)}s`;
+  }
+  if (safeMs < 60000) {
+    return `-${(safeMs / 1000).toFixed(3)}s`;
+  }
+  const mins = Math.floor(safeMs / 60000);
+  const rem = ((safeMs % 60000) / 1000).toFixed(2);
+  return `-${mins}m ${rem}s`;
+}
+
+/** Produces a safe Firestore document-key fragment representing a unique player. */
+export function toSafePlayerKey(teamId: string, playerName: string): string {
+  const raw = `${teamId}_${playerName.trim().toLowerCase()}`;
+  const sanitized = raw.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/_+/g, '_').slice(0, 80);
+  const trimmed = sanitized.replace(/^_+|_+$/g, '');
+  if (trimmed.length >= 2) return trimmed;
+  // Fallback hash for non-ASCII player names
+  let hash = 0;
+  for (let i = 0; i < raw.length; i++) {
+    hash = (hash * 31 + raw.charCodeAt(i)) | 0;
+  }
+  return `p_${Math.abs(hash).toString(36)}`;
+}
+
+function sanitizeRoomTeams(teams: Team[]): BuzzerRoomTeam[] {
+  return teams.slice(0, BUZZER_CONSTRAINTS.MAX_TEAMS).map((team) => ({
+    id: (team.id || 'team').slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_ID_LEN),
+    name: (team.name.trim() || 'Team').slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_NAME_LEN),
+    emoji: (team.emoji || '🎯').slice(0, BUZZER_CONSTRAINTS.MAX_EMOJI_LEN),
+    players: team.players
+      .map((p) => p.trim().slice(0, BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN))
+      .filter(Boolean)
+      .slice(0, BUZZER_CONSTRAINTS.MAX_PLAYERS_PER_TEAM),
+  }));
+}
+
+export interface HostRoomSyncPayload {
+  hostId: string;
+  title: string;
+  activeTileKey: string;
+  activeTileEpoch: number;
+  activeCategory: string;
+  activeQuestion: string;
+  activePoints: number;
+  isDailyDouble: boolean;
+  awaitingWager: boolean;
+  answerRevealed: boolean;
+  teams: Team[];
+}
+
+export async function syncHostBuzzerRoom(
+  roomId: string,
+  payload: HostRoomSyncPayload
+): Promise<void> {
+  const path = `rooms/${roomId}`;
+  const safePayload = {
+    hostId: (payload.hostId || '').slice(0, GAME_CONSTRAINTS.MAX_ID_LEN),
+    title: (payload.title || 'Jeopardy').slice(0, GAME_CONSTRAINTS.MAX_TITLE_LEN),
+    activeTileKey: (payload.activeTileKey || '').slice(0, BUZZER_CONSTRAINTS.MAX_TILE_KEY_LEN),
+    activeTileEpoch: Math.max(
+      0,
+      Math.min(BUZZER_CONSTRAINTS.MAX_EPOCH, Math.floor(payload.activeTileEpoch))
+    ),
+    activeCategory: (payload.activeCategory || '').slice(0, GAME_CONSTRAINTS.MAX_CAT_LEN),
+    activeQuestion: (payload.activeQuestion || '').slice(0, GAME_CONSTRAINTS.MAX_TEXT_LEN),
+    activePoints: Math.max(0, Math.min(GAME_CONSTRAINTS.MAX_PTS, Math.round(payload.activePoints))),
+    isDailyDouble: Boolean(payload.isDailyDouble),
+    awaitingWager: Boolean(payload.awaitingWager),
+    answerRevealed: Boolean(payload.answerRevealed),
+    teams: sanitizeRoomTeams(payload.teams),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'rooms', roomId), safePayload);
+  } catch (error) {
+    console.warn('Could not sync buzzer room:', error);
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export function subscribeBuzzerRoom(
+  roomId: string,
+  onData: (room: BuzzerRoomState | null) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const path = `rooms/${roomId}`;
+  return onSnapshot(
+    doc(db, 'rooms', roomId),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      const d = snap.data();
+      onData({
+        hostId: typeof d.hostId === 'string' ? d.hostId : '',
+        title: typeof d.title === 'string' ? d.title : 'Jeopardy',
+        activeTileKey: typeof d.activeTileKey === 'string' ? d.activeTileKey : '',
+        activeTileEpoch: typeof d.activeTileEpoch === 'number' ? d.activeTileEpoch : 0,
+        activeCategory: typeof d.activeCategory === 'string' ? d.activeCategory : '',
+        activeQuestion: typeof d.activeQuestion === 'string' ? d.activeQuestion : '',
+        activePoints: typeof d.activePoints === 'number' ? d.activePoints : 0,
+        isDailyDouble: Boolean(d.isDailyDouble),
+        awaitingWager: Boolean(d.awaitingWager),
+        answerRevealed: Boolean(d.answerRevealed),
+        teams: Array.isArray(d.teams) ? (d.teams as BuzzerRoomTeam[]) : [],
+      });
+    },
+    (error) => {
+      console.warn('Room listener error:', path, error);
+      onError?.(error);
+    }
+  );
+}
+
+export function subscribeRoomPlayers(
+  roomId: string,
+  onPlayers: (players: RoomPlayerJoin[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const path = `rooms/${roomId}/players`;
+  const q = query(collection(db, 'rooms', roomId, 'players'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: RoomPlayerJoin[] = snap.docs.map((docSnap) => {
+        const d = docSnap.data();
+        return {
+          id: docSnap.id,
+          teamId: typeof d.teamId === 'string' ? d.teamId : '',
+          playerName: typeof d.playerName === 'string' ? d.playerName : '',
+        };
+      });
+      onPlayers(list);
+    },
+    (error) => {
+      console.warn('Room players listener error:', path, error);
+      onError?.(error);
+    }
+  );
+}
+
+export function subscribeTileBuzzes(
+  roomId: string,
+  tileEpoch: number,
+  onBuzzes: (buzzes: BuzzEntry[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const path = `rooms/${roomId}/buzzes`;
+  const q = query(
+    collection(db, 'rooms', roomId, 'buzzes'),
+    where('tileEpoch', '==', tileEpoch),
+    limit(50)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items: BuzzEntry[] = snap.docs.map((docSnap) => {
+        const d = docSnap.data();
+        const createdAt = d.createdAt instanceof Timestamp ? d.createdAt.toMillis() : null;
+        return {
+          id: docSnap.id,
+          tileEpoch: typeof d.tileEpoch === 'number' ? d.tileEpoch : tileEpoch,
+          playerKey: typeof d.playerKey === 'string' ? d.playerKey : docSnap.id,
+          playerName: typeof d.playerName === 'string' ? d.playerName : 'Player',
+          teamId: typeof d.teamId === 'string' ? d.teamId : '',
+          teamName: typeof d.teamName === 'string' ? d.teamName : 'Team',
+          teamEmoji: typeof d.teamEmoji === 'string' ? d.teamEmoji : '🎯',
+          buzzedAtMs: typeof d.buzzedAtMs === 'number' ? d.buzzedAtMs : Date.now(),
+          serverTimeMs: createdAt,
+        };
+      });
+      // Sort primarily by authoritative server timestamp to eliminate phone clock skew;
+      // fall back to client press timestamp while a pending local write confirms.
+      items.sort((a, b) => {
+        const ta = a.serverTimeMs ?? a.buzzedAtMs;
+        const tb = b.serverTimeMs ?? b.buzzedAtMs;
+        if (ta !== tb) return ta - tb;
+        return a.buzzedAtMs - b.buzzedAtMs;
+      });
+      onBuzzes(items);
+    },
+    (error) => {
+      console.warn('Buzzes listener error:', path, error);
+      onError?.(error);
+    }
+  );
+}
+
+export async function joinRoomAsNewPlayer(
+  roomId: string,
+  teamId: string,
+  playerName: string
+): Promise<string> {
+  const safeName = playerName.trim().slice(0, BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN);
+  const safeTeamId = teamId.slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_ID_LEN);
+  if (!safeName || !safeTeamId) {
+    throw new Error('Player name and team are required.');
+  }
+  const playerId = `${Date.now().toString(36)}_${generateRoomId(6)}`;
+  const path = `rooms/${roomId}/players/${playerId}`;
+  try {
+    await setDoc(doc(db, 'rooms', roomId, 'players', playerId), {
+      teamId: safeTeamId,
+      playerName: safeName,
+      createdAt: serverTimestamp(),
+    });
+    return playerId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export interface SubmitBuzzInput {
+  tileEpoch: number;
+  playerKey: string;
+  playerName: string;
+  teamId: string;
+  teamName: string;
+  teamEmoji: string;
+  buzzedAtMs: number;
+}
+
+export async function submitBuzz(roomId: string, input: SubmitBuzzInput): Promise<void> {
+  const epochInt = Math.max(0, Math.min(BUZZER_CONSTRAINTS.MAX_EPOCH, Math.floor(input.tileEpoch)));
+  const playerKey = input.playerKey.slice(0, GAME_CONSTRAINTS.MAX_ID_LEN);
+  const buzzId = `${epochInt}_${playerKey}`;
+  const path = `rooms/${roomId}/buzzes/${buzzId}`;
+
+  try {
+    await setDoc(doc(db, 'rooms', roomId, 'buzzes', buzzId), {
+      tileEpoch: epochInt,
+      playerKey,
+      playerName: input.playerName.trim().slice(0, BUZZER_CONSTRAINTS.MAX_PLAYER_NAME_LEN) || 'Player',
+      teamId: input.teamId.slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_ID_LEN) || 'team',
+      teamName: input.teamName.trim().slice(0, BUZZER_CONSTRAINTS.MAX_TEAM_NAME_LEN) || 'Team',
+      teamEmoji: input.teamEmoji.slice(0, BUZZER_CONSTRAINTS.MAX_EMOJI_LEN) || '🎯',
+      buzzedAtMs: Math.round(input.buzzedAtMs),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    // Duplicate buzz on same tile is rejected cleanly by security rules — ignore gracefully.
+    const msg = error instanceof Error ? error.message : String(error);
+    if (msg.toLowerCase().includes('already exists') || msg.toLowerCase().includes('permission')) {
+      return;
+    }
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}

@@ -14,14 +14,18 @@ import {
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from 'lucide-react';
+import { QRCodeSVG } from 'qrcode.react';
 import {
   ANIMAL_EMOJIS,
+  type BuzzEntry,
   type JeopardyGame,
   type Team,
   type TileAwardMap,
 } from '../types/game';
 import { playSound } from '../lib/audio';
+import { formatBuzzLag, formatBuzzTime } from '../lib/buzzerService';
 
 interface ActiveClueState {
   col: number;
@@ -33,17 +37,33 @@ interface ActiveClueState {
   revealed: boolean;
 }
 
+export interface ActiveClueSyncInfo {
+  tileKey: string;
+  category: string;
+  question: string;
+  points: number;
+  isDailyDouble: boolean;
+  awaitingWager: boolean;
+  answerRevealed: boolean;
+  isNewTile: boolean;
+}
+
 interface PlayViewProps {
   game: JeopardyGame;
   teams: Team[];
   usedTiles: Set<string>;
   tileAwards: TileAwardMap;
   soundEnabled: boolean;
+  buzzerUrl: string;
+  activeBuzzes: BuzzEntry[];
   onToggleSound: () => void;
   onOpenHostMenu: () => void;
   onOpenTeamManager: () => void;
   onOpenFinalJeopardy: () => void;
   onOpenResults: () => void;
+  onOpenBuzzerQr: () => void;
+  onClearBuzzes: () => void;
+  onActiveClueSync: (info: ActiveClueSyncInfo | null) => void;
   onMarkTileUsed: (key: string) => void;
   onToggleTileRestore: (key: string) => void;
   onSetTeamCount: (count: number) => void;
@@ -65,11 +85,16 @@ export function PlayView({
   usedTiles,
   tileAwards,
   soundEnabled,
+  buzzerUrl,
+  activeBuzzes,
   onToggleSound,
   onOpenHostMenu,
   onOpenTeamManager,
   onOpenFinalJeopardy,
   onOpenResults,
+  onOpenBuzzerQr,
+  onClearBuzzes,
+  onActiveClueSync,
   onMarkTileUsed,
   onToggleTileRestore,
   onSetTeamCount,
@@ -105,6 +130,41 @@ export function PlayView({
   useEffect(() => {
     onActiveOverlayChange(Boolean(activeClue));
   }, [activeClue, onActiveOverlayChange]);
+
+  // Sync active clue state to live buzzer room whenever it changes
+  const activeCatTitleForSync = activeClue
+    ? game.categories[activeClue.col]?.title || `Category ${activeClue.col + 1}`
+    : '';
+  const activeClueObjForSync = activeClue
+    ? game.categories[activeClue.col]?.clues[activeClue.row] ?? null
+    : null;
+
+  useEffect(() => {
+    if (!activeClue || !activeClueObjForSync) {
+      onActiveClueSync(null);
+      return;
+    }
+    onActiveClueSync({
+      tileKey: `${activeClue.col}-${activeClue.row}`,
+      category: activeCatTitleForSync,
+      question: activeClueObjForSync.q || '',
+      points: activeClue.wager,
+      isDailyDouble: activeClue.dd,
+      awaitingWager: activeClue.awaitingWager,
+      answerRevealed: activeClue.revealed,
+      isNewTile: false,
+    });
+  }, [
+    activeClue?.col,
+    activeClue?.row,
+    activeClue?.wager,
+    activeClue?.dd,
+    activeClue?.awaitingWager,
+    activeClue?.revealed,
+    activeCatTitleForSync,
+    activeClueObjForSync?.q,
+    onActiveClueSync,
+  ]);
 
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -167,6 +227,16 @@ export function PlayView({
       wager: clue.pts,
       awaitingWager: clue.dd,
       revealed: false,
+    });
+    onActiveClueSync({
+      tileKey: `${col}-${row}`,
+      category: game.categories[col]?.title || `Category ${col + 1}`,
+      question: clue.q || '',
+      points: clue.pts,
+      isDailyDouble: clue.dd,
+      awaitingWager: clue.dd,
+      answerRevealed: false,
+      isNewTile: true,
     });
     playSound(clue.dd ? 'dd' : 'select', soundEnabled);
   };
@@ -269,9 +339,29 @@ export function PlayView({
           </button>
         </div>
 
-        <h1 className="font-display-board text-3xl sm:text-4xl font-black uppercase tracking-wide text-gold-400 truncate text-center flex-1">
-          {game.title || 'Jeopardy'}
-        </h1>
+        <div className="flex items-center justify-center gap-3 min-w-0 flex-1">
+          <h1 className="font-display-board text-3xl sm:text-4xl font-black uppercase tracking-wide text-gold-400 truncate text-center">
+            {game.title || 'Jeopardy'}
+          </h1>
+          {buzzerUrl && (
+            <button
+              type="button"
+              onClick={onOpenBuzzerQr}
+              title="Click to enlarge buzzer QR code"
+              className="shrink-0 bg-white rounded-md p-1 flex items-center gap-1.5 border border-gold-400/90 shadow-md hover:scale-105 transition-transform cursor-pointer"
+            >
+              <QRCodeSVG value={buzzerUrl} size={34} level="L" includeMargin={false} />
+              <span className="hidden sm:flex flex-col text-left leading-none pr-0.5">
+                <span className="text-[9px] font-black uppercase tracking-wider text-stage-950">
+                  Buzz
+                </span>
+                <span className="text-[8px] font-bold uppercase tracking-wide text-blue-700">
+                  QR
+                </span>
+              </span>
+            </button>
+          )}
+        </div>
 
         <div className="flex items-center gap-2 shrink-0">
           {game.finalJeopardy.enabled && (
@@ -413,7 +503,7 @@ export function PlayView({
             </div>
 
             {/* Clue Center */}
-            <div className="flex-1 flex flex-col items-center justify-center text-center px-4 py-4 overflow-y-auto gap-6">
+            <div className="flex-1 flex flex-col items-center justify-center text-center px-4 py-3 overflow-y-auto gap-4">
               {activeClue.awaitingWager ? (
                 <div className="max-w-lg w-full flex flex-col items-center gap-5">
                   <h2 className="font-display-board text-6xl sm:text-8xl font-black uppercase text-gold-400 tracking-wider tile-text-shadow">
@@ -450,12 +540,86 @@ export function PlayView({
                     {currentClueData.q || '(No clue text entered for this tile)'}
                   </p>
                   {activeClue.revealed && (
-                    <div className="bg-black/45 border border-gold-400/90 rounded-xl px-7 py-4 max-w-4xl animate-clue-pop">
+                    <div className="bg-black/45 border border-gold-400/90 rounded-xl px-7 py-3.5 max-w-4xl animate-clue-pop">
                       <p className="text-xl sm:text-3xl lg:text-4xl font-bold text-gold-400 leading-snug">
                         {currentClueData.a || '(No correct response entered)'}
                       </p>
                     </div>
                   )}
+
+                  {/* Live Buzzer Results: Fastest Player + up to 3 Runner-Ups */}
+                  {activeBuzzes.length > 0 && (() => {
+                    const winner = activeBuzzes[0];
+                    const winnerMs = winner.serverTimeMs ?? winner.buzzedAtMs;
+                    const runners = activeBuzzes.slice(1, 4);
+                    return (
+                      <div className="w-full max-w-3xl mt-1 flex flex-col items-center gap-2 animate-clue-pop">
+                        <div className="w-full max-w-xl bg-stage-950/90 border-2 border-gold-400 rounded-xl px-5 py-3 shadow-xl flex items-center justify-between gap-4">
+                          <div className="flex items-center gap-3 min-w-0 text-left">
+                            <span className="w-9 h-9 rounded-full bg-gold-500 text-stage-950 flex items-center justify-center shrink-0">
+                              <Zap className="w-5 h-5 fill-stage-950" />
+                            </span>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-gold-400">
+                                <span aria-hidden="true">{winner.teamEmoji}</span>
+                                <span className="truncate">{winner.teamName}</span>
+                              </div>
+                              <p className="text-xl sm:text-2xl font-black text-white truncate leading-tight">
+                                {winner.playerName}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-col items-end shrink-0">
+                            <span className="font-mono text-sm sm:text-base font-bold text-sky-300 tabular-nums">
+                              {formatBuzzTime(winnerMs)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={onClearBuzzes}
+                              className="text-[11px] font-semibold text-slate-400 hover:text-white underline cursor-pointer"
+                            >
+                              Reset buzzers
+                            </button>
+                          </div>
+                        </div>
+
+                        {runners.length > 0 && (
+                          <div className="flex flex-wrap items-center justify-center gap-2 w-full">
+                            {runners.map((entry, idx) => {
+                              const entryMs = entry.serverTimeMs ?? entry.buzzedAtMs;
+                              const diffMs = Math.max(0, entryMs - winnerMs);
+                              return (
+                                <div
+                                  key={entry.id}
+                                  className="bg-black/45 border border-white/15 rounded-lg px-3 py-1.5 flex items-center gap-2.5 text-xs"
+                                >
+                                  <span className="font-mono font-bold text-slate-400 tabular-nums">
+                                    #{idx + 2}
+                                  </span>
+                                  <span className="text-sm leading-none" aria-hidden="true">
+                                    {entry.teamEmoji}
+                                  </span>
+                                  <span className="font-semibold text-slate-100 truncate max-w-[110px]">
+                                    {entry.playerName}
+                                  </span>
+                                  <span className="text-slate-400 truncate max-w-[85px] hidden sm:inline">
+                                    ({entry.teamName})
+                                  </span>
+                                  <span className="font-mono text-[11px] text-slate-300 tabular-nums hidden md:inline">
+                                    {formatBuzzTime(entryMs)}
+                                  </span>
+                                  <span className="font-mono font-bold text-rose-400 tabular-nums">
+                                    {formatBuzzLag(diffMs)}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </>
               )}
             </div>

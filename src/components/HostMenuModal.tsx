@@ -1,4 +1,4 @@
-import { Copy, Download, Edit3, Plus, Printer, RotateCcw, Trophy, Users, X } from 'lucide-react';
+import { Copy, Edit3, Plus, Printer, QrCode, RotateCcw, Trophy, Users, X } from 'lucide-react';
 
 interface HostMenuModalProps {
   open: boolean;
@@ -11,7 +11,7 @@ interface HostMenuModalProps {
   onResetProgress: () => void;
   onCopyPlayUrl: () => void;
   onPrintAnswerKey: () => void;
-  onDownloadJson: () => void;
+  onCopyBuzzerUrl: () => void;
   onCreateNew: () => void;
 }
 
@@ -26,7 +26,7 @@ export function HostMenuModal({
   onResetProgress,
   onCopyPlayUrl,
   onPrintAnswerKey,
-  onDownloadJson,
+  onCopyBuzzerUrl,
   onCreateNew,
 }: HostMenuModalProps) {
   if (!open) return null;
@@ -105,11 +105,11 @@ export function HostMenuModal({
           </button>
           <button
             type="button"
-            onClick={onDownloadJson}
+            onClick={onCopyBuzzerUrl}
             className="w-full inline-flex items-center gap-2.5 px-4 py-2.5 rounded-lg bg-stage-800 border border-stage-700 text-sm font-semibold text-white hover:bg-stage-700 transition-colors cursor-pointer"
           >
-            <Download className="w-4 h-4 text-slate-300" />
-            Download Game (.json)
+            <QrCode className="w-4 h-4 text-sky-400" />
+            Copy Buzzer URL
           </button>
           <div className="pt-2 mt-1 border-t border-stage-700/70">
             <button

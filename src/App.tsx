@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   ANIMAL_EMOJIS,
   GAME_CONSTRAINTS,
   type AppViewMode,
+  type BuzzEntry,
   type CloudGameSummary,
   type Clue,
   type FinalJeopardyAwardMap,
@@ -32,13 +33,22 @@ import {
   saveGameToCloud,
   saveLocalHistoryEntry,
 } from './lib/gameStorage';
+import {
+  buildBuzzerUrl,
+  getOrCreateSessionRoomId,
+  subscribeRoomPlayers,
+  subscribeTileBuzzes,
+  syncHostBuzzerRoom,
+} from './lib/buzzerService';
 import { playSound } from './lib/audio';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { BuilderView } from './components/BuilderView';
 import { ClueEditorModal } from './components/ClueEditorModal';
 import { ShareUrlModal } from './components/ShareUrlModal';
 import { SavedGamesModal } from './components/SavedGamesModal';
-import { PlayView } from './components/PlayView';
+import { PlayView, type ActiveClueSyncInfo } from './components/PlayView';
+import { BuzzerView } from './components/BuzzerView';
+import { BuzzerQrModal } from './components/BuzzerQrModal';
 import { FinalJeopardyModal } from './components/FinalJeopardyModal';
 import { HostMenuModal } from './components/HostMenuModal';
 import { TeamManagerModal } from './components/TeamManagerModal';
@@ -109,6 +119,18 @@ export default function App() {
   const [revealSignal, setRevealSignal] = useState(0);
   const [closeSignal, setCloseSignal] = useState(0);
 
+  // Live Buzzer State
+  const [buzzerRoomId, setBuzzerRoomId] = useState<string>('');
+  const [buzzerQrOpen, setBuzzerQrOpen] = useState(false);
+  const [activeClueInfo, setActiveClueInfo] = useState<Omit<ActiveClueSyncInfo, 'isNewTile'> | null>(null);
+  const [activeTileEpoch, setActiveTileEpoch] = useState(0);
+  const [activeBuzzes, setActiveBuzzes] = useState<BuzzEntry[]>([]);
+  const processedJoinIdsRef = useRef<Set<string>>(new Set());
+  const lastRoomSyncSignatureRef = useRef<string>('');
+  const lastEpochTileKeyRef = useRef<string>('');
+  const firstBuzzChimeEpochRef = useRef<number>(-1);
+  const roomHostIdRef = useRef<string | null>(null);
+
   // Toast feedback
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
@@ -164,10 +186,24 @@ export default function App() {
     }
   }, [authReady, user, refreshCloudGames]);
 
-  // Route loader (/play/:id, /edit/:id, #play=..., #edit=...)
+  // Route loader (/buzzer/:roomId, /play/:id, /edit/:id, #play=..., #edit=...)
   const resolveRoute = useCallback(async (currentUser: User | null) => {
-    const pathMatch = window.location.pathname.match(/^\/(play|edit)\/([a-zA-Z0-9_-]+)$/);
+    const buzzerMatch = window.location.pathname.match(/^\/buzzer\/([a-zA-Z0-9_-]+)\/?$/);
+    if (buzzerMatch) {
+      setBuzzerRoomId(buzzerMatch[1]);
+      setViewMode('BUZZER');
+      return;
+    }
+
     const search = new URLSearchParams(window.location.search);
+    const queryRoom = search.get('room');
+    if (window.location.pathname.match(/^\/buzzer\/?$/) && queryRoom) {
+      setBuzzerRoomId(queryRoom);
+      setViewMode('BUZZER');
+      return;
+    }
+
+    const pathMatch = window.location.pathname.match(/^\/(play|edit)\/([a-zA-Z0-9_-]+)\/?$/);
     const queryMode = search.get('mode');
     const queryId = search.get('id');
 
@@ -222,8 +258,13 @@ export default function App() {
     setViewMode('BUILDER');
   }, [showToast, resetLiveBoardProgress]);
 
-  // Initial route boot once auth settles
+  // Initial route boot: launch /buzzer/:roomId instantly without waiting for auth
   useEffect(() => {
+    const isBuzzerPath = /^\/buzzer(\/|$)/.test(window.location.pathname);
+    if (isBuzzerPath) {
+      resolveRoute(null).finally(() => setBootLoading(false));
+      return;
+    }
     if (!authReady) return;
     let cancelled = false;
     (async () => {
@@ -268,6 +309,7 @@ export default function App() {
             setTeamManagerOpen(false);
             setFjOpen(false);
             setResultsOpen(false);
+            setBuzzerQrOpen(false);
           }
         }
       } else if (e.key === 'Escape') {
@@ -282,6 +324,126 @@ export default function App() {
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [viewMode, clueOverlayOpen, isSaving]);
+
+  /* ---------------- Live Buzzer Room Lifecycle (Host Side) ---------------- */
+  useEffect(() => {
+    if (!authReady || viewMode !== 'PLAY') return;
+    if (!buzzerRoomId) {
+      const scope = game.id ? `game_${game.id}` : 'draft';
+      const nextRoomId = getOrCreateSessionRoomId(scope);
+      roomHostIdRef.current = user?.uid ?? '';
+      lastRoomSyncSignatureRef.current = '';
+      setBuzzerRoomId(nextRoomId);
+    } else if (roomHostIdRef.current === null) {
+      roomHostIdRef.current = user?.uid ?? '';
+    }
+  }, [authReady, viewMode, buzzerRoomId, game.id, user?.uid]);
+
+  // Sync host game state (title, active clue, teams/players) to Firestore room
+  useEffect(() => {
+    if (!authReady || viewMode !== 'PLAY' || !buzzerRoomId) return;
+    const hostId = roomHostIdRef.current ?? user?.uid ?? '';
+    const payload = {
+      hostId,
+      title: game.title || 'Jeopardy',
+      activeTileKey: activeClueInfo?.tileKey ?? '',
+      activeTileEpoch,
+      activeCategory: activeClueInfo?.category ?? '',
+      activeQuestion: activeClueInfo?.question ?? '',
+      activePoints: activeClueInfo?.points ?? 0,
+      isDailyDouble: activeClueInfo?.isDailyDouble ?? false,
+      awaitingWager: activeClueInfo?.awaitingWager ?? false,
+      answerRevealed: activeClueInfo?.answerRevealed ?? false,
+      teams,
+    };
+
+    // Deduplicate identical writes to preserve Firestore write quota
+    const sig = JSON.stringify({
+      ...payload,
+      teams: teams.map((t) => ({ id: t.id, name: t.name, emoji: t.emoji, players: t.players })),
+    });
+    if (sig === lastRoomSyncSignatureRef.current) return;
+    lastRoomSyncSignatureRef.current = sig;
+
+    syncHostBuzzerRoom(buzzerRoomId, payload).catch(() => {
+      // Clear signature so a future update retries cleanly
+      lastRoomSyncSignatureRef.current = '';
+    });
+  }, [authReady, viewMode, buzzerRoomId, game.title, activeClueInfo, activeTileEpoch, teams, user?.uid]);
+
+  // Listen for new players joining via mobile /buzzer/:roomId and merge them into live Teams
+  useEffect(() => {
+    if (viewMode !== 'PLAY' || !buzzerRoomId) return;
+    const unsub = subscribeRoomPlayers(buzzerRoomId, (joins) => {
+      const fresh = joins.filter((j) => !processedJoinIdsRef.current.has(j.id));
+      if (fresh.length === 0) return;
+      fresh.forEach((j) => processedJoinIdsRef.current.add(j.id));
+
+      setTeams((prev) => {
+        let changed = false;
+        const next = prev.map((team) => {
+          const toAdd = fresh
+            .filter((j) => j.teamId === team.id && j.playerName.trim())
+            .map((j) => j.playerName.trim());
+          if (toAdd.length === 0) return team;
+
+          const existingLower = new Set(team.players.map((p) => p.trim().toLowerCase()));
+          const uniqueNew: string[] = [];
+          for (const name of toAdd) {
+            if (!existingLower.has(name.toLowerCase())) {
+              existingLower.add(name.toLowerCase());
+              uniqueNew.push(name);
+            }
+          }
+          if (uniqueNew.length === 0) return team;
+          changed = true;
+          return { ...team, players: [...team.players, ...uniqueNew] };
+        });
+        return changed ? next : prev;
+      });
+    });
+    return unsub;
+  }, [viewMode, buzzerRoomId]);
+
+  // Listen for buzzes on the active clue epoch
+  useEffect(() => {
+    if (viewMode !== 'PLAY' || !buzzerRoomId || !activeClueInfo?.tileKey || activeClueInfo.awaitingWager) {
+      setActiveBuzzes([]);
+      return;
+    }
+    const unsub = subscribeTileBuzzes(buzzerRoomId, activeTileEpoch, (buzzes) => {
+      setActiveBuzzes(buzzes);
+      if (buzzes.length > 0 && firstBuzzChimeEpochRef.current !== activeTileEpoch) {
+        firstBuzzChimeEpochRef.current = activeTileEpoch;
+        playSound('buzzHost', soundEnabled);
+      }
+    });
+    return unsub;
+  }, [viewMode, buzzerRoomId, activeClueInfo?.tileKey, activeClueInfo?.awaitingWager, activeTileEpoch, soundEnabled]);
+
+  const handleActiveClueSync = useCallback((info: ActiveClueSyncInfo | null) => {
+    if (!info) {
+      lastEpochTileKeyRef.current = '';
+      setActiveClueInfo(null);
+      setActiveBuzzes([]);
+      return;
+    }
+    const { isNewTile, ...rest } = info;
+    if (isNewTile || lastEpochTileKeyRef.current !== info.tileKey) {
+      lastEpochTileKeyRef.current = info.tileKey;
+      setActiveBuzzes([]);
+      setActiveTileEpoch((prev) => prev + 1);
+    }
+    setActiveClueInfo(rest);
+  }, []);
+
+  const handleClearBuzzes = useCallback(() => {
+    setActiveBuzzes([]);
+    setActiveTileEpoch((prev) => prev + 1);
+    showToast('Buzzers reset for this clue.');
+  }, [showToast]);
+
+  const buzzerUrl = buzzerRoomId ? buildBuzzerUrl(buzzerRoomId) : '';
 
   /* ---------------- Builder Mutations ---------------- */
   const handleTitleChange = (title: string) => {
@@ -429,6 +591,14 @@ export default function App() {
     setHasLiveSession(false);
     setResultsOpen(false);
     setConfirmNewBlankOpen(false);
+    setBuzzerRoomId('');
+    setBuzzerQrOpen(false);
+    setActiveClueInfo(null);
+    setActiveBuzzes([]);
+    processedJoinIdsRef.current.clear();
+    lastRoomSyncSignatureRef.current = '';
+    lastEpochTileKeyRef.current = '';
+    roomHostIdRef.current = null;
     setViewMode('BUILDER');
     window.history.replaceState(null, '', '/');
     showToast(toastText);
@@ -855,14 +1025,14 @@ export default function App() {
     await handleCopyUrl(playUrl);
   };
 
-  const handleDownloadJson = () => {
+  const handleCopyBuzzerUrl = async () => {
     setHostMenuOpen(false);
-    const blob = new Blob([JSON.stringify(game, null, 2)], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `${(game.title || 'jeopardy').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.json`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+    if (!buzzerUrl) {
+      showToast('Buzzer link is still initializing.');
+      return;
+    }
+    await handleCopyUrl(buzzerUrl);
+    showToast('Copied Buzzer URL to clipboard.');
   };
 
   const canEditDirect = !game.ownerId || (user !== null && user.uid === game.ownerId);
@@ -879,6 +1049,8 @@ export default function App() {
               Loading Board...
             </p>
           </div>
+        ) : viewMode === 'BUZZER' ? (
+          <BuzzerView roomId={buzzerRoomId} />
         ) : viewMode === 'BUILDER' ? (
           <BuilderView
             game={game}
@@ -915,6 +1087,8 @@ export default function App() {
             usedTiles={usedTiles}
             tileAwards={tileAwards}
             soundEnabled={soundEnabled}
+            buzzerUrl={buzzerUrl}
+            activeBuzzes={activeBuzzes}
             onToggleSound={() => setSoundEnabled((prev) => !prev)}
             onOpenHostMenu={() => setHostMenuOpen(true)}
             onOpenTeamManager={() => setTeamManagerOpen(true)}
@@ -923,6 +1097,9 @@ export default function App() {
               playSound('final', soundEnabled);
               setResultsOpen(true);
             }}
+            onOpenBuzzerQr={() => setBuzzerQrOpen(true)}
+            onClearBuzzes={handleClearBuzzes}
+            onActiveClueSync={handleActiveClueSync}
             onMarkTileUsed={handleMarkTileUsed}
             onToggleTileRestore={handleToggleTileRestore}
             onSetTeamCount={handleSetTeamCount}
@@ -1033,11 +1210,20 @@ export default function App() {
             setHostMenuOpen(false);
             window.setTimeout(() => window.print(), 100);
           }}
-          onDownloadJson={handleDownloadJson}
+          onCopyBuzzerUrl={handleCopyBuzzerUrl}
           onCreateNew={() => {
             setHostMenuOpen(false);
             handleRequestNewBlank();
           }}
+        />
+
+        <BuzzerQrModal
+          open={buzzerQrOpen}
+          buzzerUrl={buzzerUrl}
+          gameTitle={game.title}
+          playerCount={teams.reduce((sum, t) => sum + t.players.length, 0)}
+          onClose={() => setBuzzerQrOpen(false)}
+          onCopyUrl={handleCopyBuzzerUrl}
         />
 
         <ConfirmNewBlankModal

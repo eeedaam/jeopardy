@@ -50,6 +50,175 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "BuzzerRoom": {
+      "title": "BuzzerRoom",
+      "description": "Ephemeral live buzzer session state synced from the host /play screen to mobile guests at /buzzer/{roomId}.",
+      "type": "object",
+      "properties": {
+        "hostId": {
+          "type": "string",
+          "description": "Optional Firebase Auth UID of the signed-in host, or empty string for guest/local host sessions.",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "description": "Game title displayed in the buzzer room.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "activeTileKey": {
+          "type": "string",
+          "description": "Currently open tile key (col-row) or empty string when between clues.",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "activeTileEpoch": {
+          "type": "number",
+          "description": "Monotonic counter incremented each time a clue opens or buzzes are cleared."
+        },
+        "activeCategory": {
+          "type": "string",
+          "description": "Category title of the currently open clue.",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "activeQuestion": {
+          "type": "string",
+          "description": "Question text shown on mobile buzzers.",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "activePoints": {
+          "type": "number",
+          "description": "Point value or wager for the currently open clue."
+        },
+        "isDailyDouble": {
+          "type": "boolean",
+          "description": "Whether the currently open clue is a Daily Double."
+        },
+        "awaitingWager": {
+          "type": "boolean",
+          "description": "Whether the host is still collecting the Daily Double wager."
+        },
+        "answerRevealed": {
+          "type": "boolean",
+          "description": "Whether the host has revealed the correct response."
+        },
+        "teams": {
+          "type": "array",
+          "description": "Bounded summary list (max 10) of teams and their player names for guest selection."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last room state update."
+        }
+      },
+      "required": [
+        "hostId",
+        "title",
+        "activeTileKey",
+        "activeTileEpoch",
+        "activeCategory",
+        "activeQuestion",
+        "activePoints",
+        "isDailyDouble",
+        "awaitingWager",
+        "answerRevealed",
+        "teams",
+        "updatedAt"
+      ]
+    },
+    "RoomPlayer": {
+      "title": "RoomPlayer",
+      "description": "Append-only guest player join record added when a mobile player creates themselves on a team.",
+      "type": "object",
+      "properties": {
+        "teamId": {
+          "type": "string",
+          "description": "Target team ID to join.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "playerName": {
+          "type": "string",
+          "description": "Player display name typed on the mobile device.",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the player joined."
+        }
+      },
+      "required": [
+        "teamId",
+        "playerName",
+        "createdAt"
+      ]
+    },
+    "BuzzEntry": {
+      "title": "BuzzEntry",
+      "description": "Immutable buzzer press event scoped to a single activeTileEpoch.",
+      "type": "object",
+      "properties": {
+        "tileEpoch": {
+          "type": "number",
+          "description": "Epoch number matching the room activeTileEpoch at press time."
+        },
+        "playerKey": {
+          "type": "string",
+          "description": "Stable identifier for the player buzzing in.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "playerName": {
+          "type": "string",
+          "description": "Display name of the player who buzzed.",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "teamId": {
+          "type": "string",
+          "description": "ID of the player's team.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "teamName": {
+          "type": "string",
+          "description": "Display name of the player's team.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "teamEmoji": {
+          "type": "string",
+          "description": "Animal mascot emoji for the player's team.",
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "buzzedAtMs": {
+          "type": "number",
+          "description": "Client epoch timestamp in milliseconds recorded at button press."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Authoritative server timestamp used to break clock skew between devices."
+        }
+      },
+      "required": [
+        "tileEpoch",
+        "playerKey",
+        "playerName",
+        "teamId",
+        "teamName",
+        "teamEmoji",
+        "buzzedAtMs",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -58,6 +227,24 @@
         "$ref": "#/entities/Game"
       },
       "description": "Stores custom Jeopardy games. Individual games are readable by unguessable ID so hosts can open /play/{gameId} on any projector screen; listing, creating, updating, and deleting are strictly scoped to the verified ownerId."
+    },
+    "/rooms/{roomId}": {
+      "schema": {
+        "$ref": "#/entities/BuzzerRoom"
+      },
+      "description": "Ephemeral live buzzer room state readable by exact unguessable roomId so mobile guests can view the current clue and team roster."
+    },
+    "/rooms/{roomId}/players/{playerId}": {
+      "schema": {
+        "$ref": "#/entities/RoomPlayer"
+      },
+      "description": "Append-only guest player joins synced back to the host's live team roster."
+    },
+    "/rooms/{roomId}/buzzes/{buzzId}": {
+      "schema": {
+        "$ref": "#/entities/BuzzEntry"
+      },
+      "description": "Immutable live buzzer presses per tileEpoch, synced in real time to the host screen."
     }
   }
 }

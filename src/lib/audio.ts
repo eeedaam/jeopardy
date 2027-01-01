@@ -1,4 +1,4 @@
-export type SoundEffectType = 'right' | 'wrong' | 'timeout' | 'dd' | 'select' | 'final';
+export type SoundEffectType = 'right' | 'wrong' | 'timeout' | 'dd' | 'select' | 'final' | 'buzz' | 'buzzHost';
 
 let sharedCtx: AudioContext | null = null;
 
@@ -70,6 +70,16 @@ export function playSound(type: SoundEffectType, enabled: boolean): void {
         tone(392, 0, 0.22, 'triangle', 0.14);
         tone(523.25, 0.18, 0.22, 'triangle', 0.14);
         tone(659.25, 0.36, 0.42, 'triangle', 0.14);
+        break;
+      case 'buzz':
+        // Crisp, punchy tactile game-show buzzer ding
+        tone(660, 0, 0.1, 'triangle', 0.22);
+        tone(990, 0.035, 0.22, 'sine', 0.18);
+        break;
+      case 'buzzHost':
+        // Subtle chime for the host when the first player locks in
+        tone(880, 0, 0.09, 'triangle', 0.12);
+        tone(1174.66, 0.06, 0.16, 'sine', 0.1);
         break;
     }
   } catch {

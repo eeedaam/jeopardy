@@ -28,6 +28,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidRoomId(id) {
+      return id is string && id.size() >= 6 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function isValidClue(clue) {
       return clue is map
         && clue.keys().hasAll(['q', 'a', 'pts', 'dd'])
@@ -70,6 +74,71 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidRoomTeam(team) {
+      return team is map
+        && team.keys().hasAll(['id', 'name', 'emoji', 'players'])
+        && team.keys().hasOnly(['id', 'name', 'emoji', 'players'])
+        && team.id is string && team.id.size() >= 1 && team.id.size() <= 80
+        && team.name is string && team.name.size() >= 1 && team.name.size() <= 60
+        && team.emoji is string && team.emoji.size() >= 1 && team.emoji.size() <= 16
+        && team.players is list && team.players.size() <= 30;
+    }
+
+    function isValidBuzzerRoom(data) {
+      return data.keys().hasAll([
+          'hostId', 'title', 'activeTileKey', 'activeTileEpoch',
+          'activeCategory', 'activeQuestion', 'activePoints',
+          'isDailyDouble', 'awaitingWager', 'answerRevealed',
+          'teams', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'hostId', 'title', 'activeTileKey', 'activeTileEpoch',
+          'activeCategory', 'activeQuestion', 'activePoints',
+          'isDailyDouble', 'awaitingWager', 'answerRevealed',
+          'teams', 'updatedAt'
+        ])
+        && data.hostId is string && data.hostId.size() <= 128
+        && data.title is string && data.title.size() <= 120
+        && data.activeTileKey is string && data.activeTileKey.size() <= 32
+        && data.activeTileEpoch is number && data.activeTileEpoch >= 0 && data.activeTileEpoch <= 1000000
+        && data.activeCategory is string && data.activeCategory.size() <= 80
+        && data.activeQuestion is string && data.activeQuestion.size() <= 500
+        && data.activePoints is number && data.activePoints >= 0 && data.activePoints <= 100000
+        && data.isDailyDouble is bool
+        && data.awaitingWager is bool
+        && data.answerRevealed is bool
+        && data.teams is list && data.teams.size() <= 10
+        && (data.teams.size() == 0 || isValidRoomTeam(data.teams[0]))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoomPlayer(data) {
+      return data.keys().hasAll(['teamId', 'playerName', 'createdAt'])
+        && data.keys().hasOnly(['teamId', 'playerName', 'createdAt'])
+        && data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 80
+        && data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 50
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBuzzEntry(data) {
+      return data.keys().hasAll([
+          'tileEpoch', 'playerKey', 'playerName', 'teamId',
+          'teamName', 'teamEmoji', 'buzzedAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'tileEpoch', 'playerKey', 'playerName', 'teamId',
+          'teamName', 'teamEmoji', 'buzzedAtMs', 'createdAt'
+        ])
+        && data.tileEpoch is number && data.tileEpoch >= 0 && data.tileEpoch <= 1000000
+        && data.playerKey is string && data.playerKey.size() >= 1 && data.playerKey.size() <= 128
+        && data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 50
+        && data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 80
+        && data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 60
+        && data.teamEmoji is string && data.teamEmoji.size() >= 1 && data.teamEmoji.size() <= 16
+        && data.buzzedAtMs is number && data.buzzedAtMs >= 0 && data.buzzedAtMs <= 9999999999999
+        && data.createdAt is timestamp;
+    }
+
     match /games/{gameId} {
       // Single-document read allowed by exact valid ID so hosts can open /play/{gameId} on any screen without login.
       // Contains zero PII (only game board title, categories, clues, and owner UID).
@@ -78,7 +147,7 @@ service cloud.firestore {
       // Listing games is strictly restricted to the signed-in owner's own games.
       allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
 
-      // Creating a game requires verified Google sign-in, strict schema, owner match, and server timestamps.
+      // Creating a game requires verified sign-in, strict schema, owner match, and server timestamps.
       allow create: if isVerifiedUser()
         && isValidId(gameId)
         && isValidGame(incoming())
@@ -100,6 +169,72 @@ service cloud.firestore {
       allow delete: if isVerifiedUser()
         && isValidId(gameId)
         && existing().ownerId == request.auth.uid;
+    }
+
+    match /rooms/{roomId} {
+      // Single-document read allowed by exact unguessable roomId so mobile guests at /buzzer/{roomId} can join without login.
+      allow get: if isValidRoomId(roomId);
+
+      // Never allow enumerating active buzzer rooms.
+      allow list: if false;
+
+      // Host initializes the ephemeral buzzer room. If signed in, hostId must match auth.uid; otherwise empty string.
+      allow create: if isValidRoomId(roomId)
+        && isValidBuzzerRoom(incoming())
+        && incoming().updatedAt == request.time
+        && ((isSignedIn() && incoming().hostId == request.auth.uid)
+          || (!isSignedIn() && incoming().hostId == ''));
+
+      // Host updates active clue & team roster. If room was created by a signed-in host, enforce matching UID.
+      allow update: if isValidRoomId(roomId)
+        && isValidBuzzerRoom(incoming())
+        && incoming().hostId == existing().hostId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'activeTileKey', 'activeTileEpoch', 'activeCategory',
+          'activeQuestion', 'activePoints', 'isDailyDouble', 'awaitingWager',
+          'answerRevealed', 'teams', 'updatedAt'
+        ])
+        && (existing().hostId == '' || (isSignedIn() && existing().hostId == request.auth.uid));
+
+      // Only the owning host can delete a room; anonymous rooms are not deletable by arbitrary clients.
+      allow delete: if isValidRoomId(roomId)
+        && isSignedIn()
+        && existing().hostId == request.auth.uid;
+
+      match /players/{playerId} {
+        // Guests and host can read join records strictly scoped to a valid existing roomId.
+        allow get, list: if isValidRoomId(roomId)
+          && exists(/databases/$(database)/documents/rooms/$(roomId));
+
+        // Guests can add themselves once to an existing room (append-only, zero overwrites).
+        allow create: if isValidRoomId(roomId)
+          && isValidId(playerId)
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && isValidRoomPlayer(incoming())
+          && incoming().createdAt == request.time;
+
+        allow update, delete: if false;
+      }
+
+      match /buzzes/{buzzId} {
+        // Host and guests read buzzes strictly scoped to a valid existing roomId.
+        allow get, list: if isValidRoomId(roomId)
+          && exists(/databases/$(database)/documents/rooms/$(roomId));
+
+        // Immutable single-buzz create only when parent room has an active open clue matching tileEpoch.
+        allow create: if isValidRoomId(roomId)
+          && isValidId(buzzId)
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && isValidBuzzEntry(incoming())
+          && buzzId == string(int(incoming().tileEpoch)) + '_' + incoming().playerKey
+          && incoming().createdAt == request.time
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.activeTileEpoch == incoming().tileEpoch
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.activeTileKey != ''
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.awaitingWager == false;
+
+        allow update, delete: if false;
+      }
     }
   }
 }
