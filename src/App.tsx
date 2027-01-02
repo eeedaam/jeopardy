@@ -930,12 +930,18 @@ export default function App() {
 
   /* ---------------- Save & Share URLs ---------------- */
   const saveGameInternal = async (activeUser: User | null) => {
+    if (!activeUser) {
+      setPendingAfterAuth('SAVE_CLOUD');
+      setAuthModalOpen(true);
+      return;
+    }
+
     setIsSaving(true);
     try {
       const rows = game.categories[0]?.clues.length ?? 5;
       const safeTitle = game.title.trim() || 'Untitled Jeopardy Game';
 
-      if (activeUser && activeUser.emailVerified) {
+      if (activeUser.emailVerified) {
         const res = await saveGameToCloud({ ...game, title: safeTitle }, activeUser.uid);
         setGame((prev) => ({ ...prev, id: res.id, ownerId: activeUser.uid, title: safeTitle }));
         window.history.replaceState(null, '', `/edit/${res.id}`);
@@ -956,21 +962,10 @@ export default function App() {
         return;
       }
 
-      // Signed out fallback: instant self-contained compressed URL
-      const hashed = await buildHashUrls({ ...game, title: safeTitle });
-      window.history.replaceState(null, '', `#edit=${hashed.token}`);
-      const updatedHistory = saveLocalHistoryEntry({
-        id: hashed.playUrl,
-        title: safeTitle,
-        playUrl: hashed.playUrl,
-        editUrl: hashed.editUrl,
-        categoriesCount: game.categories.length,
-        rowsCount: rows,
-        isCloud: false,
-      });
-      setLocalHistory(updatedHistory);
-      setShareUrls({ playUrl: hashed.playUrl, editUrl: hashed.editUrl, isCloud: false });
-      setShareOpen(true);
+      // Signed in but email not yet verified: prompt verification in AuthModal
+      showToast('Please verify your email address before saving and getting a URL.');
+      setPendingAfterAuth('SAVE_CLOUD');
+      setAuthModalOpen(true);
     } catch {
       showToast('Could not save game. Please try again.');
     } finally {
@@ -979,6 +974,11 @@ export default function App() {
   };
 
   const handleSaveAndShare = () => {
+    if (!user) {
+      setPendingAfterAuth('SAVE_CLOUD');
+      setAuthModalOpen(true);
+      return;
+    }
     saveGameInternal(user);
   };
 
@@ -1340,6 +1340,12 @@ export default function App() {
 
   const handleCopyCurrentPlayUrl = async () => {
     setHostMenuOpen(false);
+    if (!user) {
+      setPendingAfterAuth('SAVE_CLOUD');
+      setAuthModalOpen(true);
+      showToast('Sign in to save and copy your Play URL.');
+      return;
+    }
     if (game.id) {
       await handleCopyUrl(buildCloudUrls(game.id).playUrl);
       return;
@@ -1350,6 +1356,12 @@ export default function App() {
 
   const handleCopyBuzzerUrl = async () => {
     setHostMenuOpen(false);
+    if (!user) {
+      setPendingAfterAuth('NONE');
+      setAuthModalOpen(true);
+      showToast('Sign in to host live buzzers and copy the buzzer URL.');
+      return;
+    }
     if (!buzzerUrl) {
       showToast('Buzzer link is still initializing.');
       return;
@@ -1444,29 +1456,6 @@ export default function App() {
                   Return to Home
                 </button>
               </div>
-            </div>
-          </main>
-        ) : viewMode === 'BUILDER' && !user ? (
-          <main className="min-h-screen flex items-center justify-center p-6">
-            <div className="w-full max-w-md bg-stage-850 border border-stage-600 rounded-2xl p-7 shadow-2xl text-center space-y-5 animate-clue-pop">
-              <div className="w-14 h-14 mx-auto rounded-full bg-stage-900 border border-gold-400/60 flex items-center justify-center">
-                <Lock className="w-7 h-7 text-gold-400" />
-              </div>
-              <div className="space-y-2">
-                <h1 className="font-display-board text-4xl font-black uppercase text-gold-400 tracking-wide">
-                  Jeopardy
-                </h1>
-                <p className="text-sm text-slate-300 leading-relaxed">
-                  Sign in to create, edit, and host your own Jeopardy games with live mobile buzzers.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={handleOpenSignIn}
-                className="w-full px-5 py-3 rounded-xl bg-gold-500 text-stage-950 font-bold text-sm hover:bg-gold-400 transition-colors cursor-pointer"
-              >
-                Sign in
-              </button>
             </div>
           </main>
         ) : viewMode === 'BUILDER' ? (
@@ -1609,7 +1598,7 @@ export default function App() {
 
         <HostMenuModal
           open={hostMenuOpen}
-          canEditDirect={canEditDirect && Boolean(user)}
+          canEditDirect={canEditDirect}
           soundEnabled={soundEnabled}
           onToggleSound={() => setSoundEnabled((prev) => !prev)}
           onClose={() => setHostMenuOpen(false)}

@@ -1,5 +1,5 @@
 import { type ChangeEvent, useRef } from 'react';
-import { LogOut, Minus, Play, Plus, RotateCcw, Upload } from 'lucide-react';
+import { Lock, LogOut, Minus, Play, Plus, RotateCcw, Upload } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import {
   GAME_CONSTRAINTS,
@@ -160,9 +160,10 @@ export function BuilderView({
             type="button"
             onClick={onSaveAndShare}
             disabled={isSaving}
-            className="px-4 py-2 rounded-lg bg-gold-500 text-stage-950 text-sm font-bold hover:bg-gold-400 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-gold-500 text-stage-950 text-sm font-bold hover:bg-gold-400 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            {isSaving ? 'Saving...' : 'Save & Get URL'}
+            {!user && <Lock className="w-3.5 h-3.5" />}
+            {isSaving ? 'Saving...' : user ? 'Save & Get URL' : 'Sign in to Save & Get URL'}
           </button>
         </div>
       </section>
@@ -420,7 +421,7 @@ export function BuilderView({
               <p className="text-xs text-slate-400 mt-0.5">
                 {user
                   ? `Signed in as ${user.email ?? 'your account'}`
-                  : 'Sign in to create, edit, and save your Jeopardy games.'}
+                  : 'Sign in to save your games and get shareable URLs.'}
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -501,7 +502,7 @@ export function BuilderView({
             >
               Manage all saved games
             </button>
-            {user && (
+            {user ? (
               <button
                 type="button"
                 onClick={onSignOut}
@@ -510,6 +511,16 @@ export function BuilderView({
                 <LogOut className="w-3.5 h-3.5" />
                 Sign out
               </button>
+            ) : (
+              recentItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onSignIn}
+                  className="text-xs font-semibold text-slate-200 hover:text-white transition-colors cursor-pointer"
+                >
+                  Sign in
+                </button>
+              )
             )}
           </div>
         </div>
